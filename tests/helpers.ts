@@ -41,3 +41,8 @@ export async function activeAgreement(c: Ctx, over: any = {}) {
 export const day = async (c: Ctx, id: string) => (await c.db.query<any>('SELECT * FROM contract_days WHERE agreement_id=$1 ORDER BY day_index', [id])).rows;
 export const ledgerNet = async (c: Ctx, id: string) => (await c.db.query<any>(`SELECT COALESCE(SUM(CASE WHEN entry_type='ACCRUAL' THEN amount_cents ELSE -amount_cents END),0)::int n FROM billing_ledger WHERE agreement_id=$1`, [id])).rows[0].n as number;
 export const incidentId = async (c: Ctx) => (await c.db.query<any>(`SELECT id FROM incidents WHERE ref='INC-001'`)).rows[0]?.id as string;
+
+/** Cookie header from a response's Set-Cookie lines (session + CSRF cookie). */
+export const jar = (r: Response) => r.headers.getSetCookie().map((x) => x.split(';')[0]).filter((x) => !/=$/.test(x)).join('; ');
+/** The CSRF token a browser would read from the `vcsrf` cookie. */
+export const csrfOf = (cookie: string) => /(?:^|;\s*)vcsrf=([^;]+)/.exec(cookie)?.[1] ?? '';

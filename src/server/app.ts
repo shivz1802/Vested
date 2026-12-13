@@ -19,20 +19,13 @@ import { seedBase, seedVisit, isVisitorUser, PERSONAS, DEMO_TERMS } from '../see
 import { designatedIds, primaryIds, backupIds, withHandoffs, HANDOFF_BUSINESS_DAYS } from '../domain/adjudication.js';
 import { redactDeep } from '../ai/redact.js';
 import { CURRENCIES } from '../domain/pricing.js';
+import { sessionCookies, clearCookies, readSession, csrfOk, type Session } from './session.js';
+import type { EmailTransport } from '../notify/email.js';
+import { sha256, newId, audit } from '../services/common.js';
 
-export interface Deps { db: Db; stripe: StripeGateway; llm: Llm | null; }
-declare module 'express-serve-static-core' { interface Request { principal?: Principal } }
-
-// ---- session cookie: HMAC-signed user id (demo auth only; see docs/RISK_REGISTER.md) ----
-const sign = (v: string) => crypto.createHmac('sha256', config.sessionSecret).update(v).digest('base64url');
-const makeCookie = (userId: string) => `${userId}.${sign(userId)}`;
-function readCookie(req: Request): string | null {
-  const m = /(?:^|;\s*)vs=([^;]+)/.exec(req.headers.cookie ?? ''); if (!m) return null;
-  const [id, sig] = decodeURIComponent(m[1]).split('.');
-  if (!id || !sig) return null;
-  const a = Buffer.from(sig), b = Buffer.from(sign(id));
-  return a.length === b.length && crypto.timingSafeEqual(a, b) ? id : null;
-}
+export interface Deps { db: Db; stripe: StripeGateway; llm: Llm | null; email?: EmailTransport | null }
+declare module 'express-serve-static-core' { interface Request { principal?: Principal; session?: Session } }
+export const MAGIC_LINK_TTL_MS = 15 * 60_000;
 
 // ---- tiny in-memory rate limiter ----
 const hits = new Map<string, { n: number; t: number }>();
@@ -72,23 +65,60 @@ export function createApp(deps: Deps) {
   app.use(limit('api', 300, 60_000));
 
   app.use('/api', async (req, _res, next) => {
-    try { const id = readCookie(req); if (id) req.principal = (await loadPrincipal(db, id)) ?? undefined; next(); } catch (e) { next(e); }
+    try {
+      const s = readSession(req);
+      if (s) { req.session = s; req.principal = (await loadPrincipal(db, s.u)) ?? undefined; }
+      // CSRF: every state-changing request made with a session must echo the session's CSRF token in a header.
+      if (s && !['GET', 'HEAD', 'OPTIONS'].includes(req.method) && !csrfOk(req, s)) return next(new HttpError(403, 'missing or invalid CSRF token; reload the page', 'csrf'));
+      next();
+    } catch (e) { next(e); }
   });
   const need = (req: Request) => { if (!req.principal) throw new HttpError(401, 'sign in required'); return req.principal; };
   const demoOnly = (_req: Request, _res: Response, next: NextFunction) => (config.demoMode ? next() : next(new HttpError(404, 'not found')));
+  // Demo powers ("Viewing as", simulated clock, persona switching) need DEMO_MODE *and* a demo session. A real sign-in never gets them.
+  const demoSession = (req: Request, _res: Response, next: NextFunction) => (!config.demoMode ? next(new HttpError(404, 'not found')) : req.session?.demo ? next() : next(new HttpError(403, 'only available inside a demo session', 'not_demo')));
+  const isDemoIdentity = (userId: string) => isVisitorUser(userId) || PERSONAS.some((x) => x.id === userId);
+  // Real sign-in: on with an email provider; in development without one, links are printed to the server console instead.
+  const emailLogin = !!deps.email || process.env.NODE_ENV !== 'production';
+  const setSession = (res: Response, userId: string, demo: boolean) => res.setHeader('Set-Cookie', sessionCookies(userId, demo));
 
-  app.get('/api/config', (_req, res) => res.json({ demo_mode: config.demoMode, stripe_configured: !!config.stripeSecretKey, ai_configured: !!deps.llm, ai_model: deps.llm?.model ?? null, currencies: CURRENCIES, personas: config.demoMode ? PERSONAS : [] }));
+  app.get('/api/config', (_req, res) => res.json({ demo_mode: config.demoMode, stripe_configured: !!config.stripeSecretKey, ai_configured: !!deps.llm, ai_model: deps.llm?.model ?? null, currencies: CURRENCIES, personas: config.demoMode ? PERSONAS : [], email_login: emailLogin }));
   app.get('/api/health', (_req, res) => res.json({ ok: true }));
 
   app.post('/api/auth/demo-login', demoOnly, limit('login', 30, 60_000), wrap(async (req, res) => {
     const { email } = z.object({ email: z.string().email() }).parse(req.body);
-    const u = (await db.query<any>('SELECT id FROM users WHERE email=$1', [email])).rows[0];
-    if (!u) throw new HttpError(401, 'unknown demo user');
-    res.setHeader('Set-Cookie', `vs=${encodeURIComponent(makeCookie(u.id))}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400${config.publicUrl.startsWith('https') ? '; Secure' : ''}`);
+    const persona = PERSONAS.find((x) => x.email === email); // seeded demo personas only: never a real account
+    if (!persona) throw new HttpError(401, 'unknown demo user');
+    setSession(res, persona.id, true);
     return { ok: true };
   }));
-  app.post('/api/auth/logout', (_req, res) => { res.setHeader('Set-Cookie', 'vs=; HttpOnly; Path=/; Max-Age=0'); res.json({ ok: true }); });
-  app.get('/api/me', wrap(async (req) => { const p = need(req); const orgs = (await db.query<any>('SELECT id,name,kind FROM organizations WHERE id = ANY($1::text[])', [p.memberships.map((m) => m.org_id)])).rows; return { user: { id: p.userId, name: p.name, email: p.email }, memberships: p.memberships, orgs, demo_visitor: config.demoMode && isVisitorUser(p.userId) }; }));
+
+  // ---------- email magic link (real sign-in) ----------
+  app.post('/api/auth/magic-link', limit('magic', 5, 60_000), wrap(async (req) => {
+    if (!emailLogin) throw new HttpError(503, 'email sign-in is not configured on this deployment; use the demo', 'email_disabled');
+    const { email } = z.object({ email: z.string().email().max(254) }).parse(req.body);
+    const u = (await db.query<any>(`SELECT u.id, u.email FROM users u WHERE lower(u.email)=lower($1) AND EXISTS (SELECT 1 FROM memberships m WHERE m.user_id=u.id AND m.revoked_at IS NULL)`, [email])).rows[0];
+    // Same answer whether or not the account exists (no account enumeration). Demo identities cannot sign in by email.
+    if (u && !isVisitorUser(u.id)) {
+      const token = crypto.randomBytes(32).toString('base64url');
+      await db.query('INSERT INTO auth_tokens(token_hash,user_id,expires_at) VALUES ($1,$2,$3)', [sha256(token), u.id, new Date(Date.now() + MAGIC_LINK_TTL_MS)]);
+      const link = `${config.publicUrl}/#/login?token=${token}`;
+      if (deps.email) await deps.email.send({ to: u.email, subject: 'Your Vested sign-in link', text: `Sign in to Vested (valid for 15 minutes, one use):\n\n${link}\n\nIf you did not ask for this, ignore this email.` });
+      else console.log(`[auth] dev magic link for ${u.email}: ${link}`);
+    }
+    return { ok: true };
+  }));
+  app.post('/api/auth/verify', limit('verify', 20, 60_000), wrap(async (req, res) => {
+    const { token } = z.object({ token: z.string().min(20).max(200) }).parse(req.body);
+    // Atomic single use: the UPDATE succeeds once, and only before expiry.
+    const r = (await db.query<any>('UPDATE auth_tokens SET used_at=now() WHERE token_hash=$1 AND used_at IS NULL AND expires_at > now() RETURNING user_id', [sha256(token)])).rows[0];
+    if (!r) throw new HttpError(401, 'this sign-in link is invalid, expired or already used', 'bad_token');
+    setSession(res, r.user_id, false);
+    await audit(db, r.user_id, 'SIGNED_IN', 'user', r.user_id, null, { method: 'magic_link' });
+    return { ok: true };
+  }));
+  app.post('/api/auth/logout', (_req, res) => { res.setHeader('Set-Cookie', clearCookies()); res.json({ ok: true }); });
+  app.get('/api/me', wrap(async (req) => { const p = need(req); const orgs = (await db.query<any>('SELECT id,name,kind FROM organizations WHERE id = ANY($1::text[])', [p.memberships.map((m) => m.org_id)])).rows; return { user: { id: p.userId, name: p.name, email: p.email }, memberships: p.memberships, orgs, demo_session: !!req.session?.demo, demo_visitor: config.demoMode && !!req.session?.demo && isVisitorUser(p.userId) }; }));
 
   // ---------- directory (for agreement creation; agency admins only) ----------
   app.get('/api/directory', wrap(async (req) => {
@@ -140,7 +170,7 @@ export function createApp(deps: Deps) {
     const notifications = (await db.query<any>('SELECT kind,message,created_at FROM notifications WHERE agreement_id=$1 AND org_id = ANY($2::text[]) ORDER BY created_at DESC', [a.id, p.memberships.map((m) => m.org_id)])).rows;
     const pending_checkout = (await db.query<any>(`SELECT url FROM checkout_sessions WHERE agreement_id=$1 AND status='OPEN' AND kind='subscription' ORDER BY created_at DESC LIMIT 1`, [a.id])).rows[0] ?? null;
     return {
-      agreement: { id: a.id, status: a.status, payment_status: a.payment_status, current_version: a.current_version, activated_at: a.activated_at, sim_now: a.sim_now, now: agreementNow(a), demo_mode: config.demoMode },
+      agreement: { id: a.id, status: a.status, payment_status: a.payment_status, current_version: a.current_version, activated_at: a.activated_at, sim_now: a.sim_now, now: agreementNow(a), demo_mode: config.demoMode && !!req.session?.demo },
       my_party: partyOf(p, a), i_am_reviewer: designatedIds(terms.reviewers).includes(p.userId), my_user_id: p.userId,
       terms, effective_version: version, versions: versions.map((v) => ({ version: v.version, terms_hash: v.terms_hash, created_at: v.created_at, terms: v.terms })), acceptances, days, totals, incidents,
       reviewers: names, billing: { customer: customer && { id: customer.id, test_clock: !!customer.test_clock_id }, subscription: sub, invoices, ledger, reconciliation: await reconcile(db, stripe, a.id).catch(() => null), pending_checkout_url: pending_checkout?.url ?? null }, audit, notifications,
@@ -202,11 +232,15 @@ export function createApp(deps: Deps) {
   }));
 
   // ---------- DEMO MODE controls (never enabled in a real deployment) ----------
-  const inAgreement = async (req: Request) => { const p = need(req); const a = await getAgreementFor(db, p, param(req, 'id')); return { p, a }; };
-  app.post('/api/demo/:id/deploy', demoOnly, wrap(async (req) => { const { a } = await inAgreement(req); return demoDeploy(db, a.id); }));
-  app.post('/api/demo/:id/advance', demoOnly, wrap(async (req) => { const { a } = await inAgreement(req); const b = z.object({ through_day: z.number().int().min(1).max(30).optional(), by: z.number().int().min(1).max(30).optional(), at_day_start: z.boolean().optional() }).parse(req.body); if (!b.through_day && !b.by) throw new HttpError(422, 'through_day or by required'); const r = await demoAdvance(db, a.id, b.through_day ?? 1, { autoFix: false, by: b.by, atDayStart: b.at_day_start }); for (let i = 0; i < 4; i++) await processOutbox(db, stripe).catch(() => {}); return r; }));
-  app.post('/api/demo/:id/fix-deployed', demoOnly, wrap(async (req) => { const { a } = await inAgreement(req); const r = await demoFixDeployed(db, a.id); for (let i = 0; i < 4; i++) await processOutbox(db, stripe).catch(() => {}); return r; }));
-  app.post('/api/demo/:id/process-outbox', demoOnly, wrap(async (req) => { const { a } = await inAgreement(req); return processOutbox(db, stripe); }));
+  const inAgreement = async (req: Request) => {
+    const p = need(req); const a = await getAgreementFor(db, p, param(req, 'id'));
+    if (!p.memberships.some((m) => m.org_id === a.agency_org_id || m.org_id === a.client_org_id)) throw new HttpError(403, 'only the agency or the client can use these controls');
+    return { p, a };
+  };
+  app.post('/api/demo/:id/deploy', demoSession, wrap(async (req) => { const { a } = await inAgreement(req); return demoDeploy(db, a.id); }));
+  app.post('/api/demo/:id/advance', demoSession, wrap(async (req) => { const { a } = await inAgreement(req); const b = z.object({ through_day: z.number().int().min(1).max(30).optional(), by: z.number().int().min(1).max(30).optional(), at_day_start: z.boolean().optional() }).parse(req.body); if (!b.through_day && !b.by) throw new HttpError(422, 'through_day or by required'); const r = await demoAdvance(db, a.id, b.through_day ?? 1, { autoFix: false, by: b.by, atDayStart: b.at_day_start }); for (let i = 0; i < 4; i++) await processOutbox(db, stripe).catch(() => {}); return r; }));
+  app.post('/api/demo/:id/fix-deployed', demoSession, wrap(async (req) => { const { a } = await inAgreement(req); const r = await demoFixDeployed(db, a.id); for (let i = 0; i < 4; i++) await processOutbox(db, stripe).catch(() => {}); return r; }));
+  app.post('/api/demo/:id/process-outbox', demoSession, wrap(async (req) => { const { a } = await inAgreement(req); return processOutbox(db, stripe); }));
   // V2 "Start demo": every visitor gets their own tenants, users, agreement (and, at checkout, their own Stripe customer).
   app.post('/api/demo/start', demoOnly, limit('start', 20, 60_000), wrap(async (req, res) => {
     const { currency } = z.object({ currency: z.enum(CURRENCIES).default('USD') }).parse(req.body ?? {});
@@ -215,19 +249,19 @@ export function createApp(deps: Deps) {
     const ada = (await loadPrincipal(db, ids.ada))!, priya = (await loadPrincipal(db, ids.priya))!;
     const { id } = await createAgreement(db, ada, { ...DEMO_TERMS(), currency, health_criteria: { ...DEMO_TERMS().health_criteria, grace_hours: 24 }, client_org_id: ids.client, repository_id: ids.repo, reviewers: { mode: 'DUAL_TECH_LEADS', tech_lead_user_ids: [ids.grace, ids.marcus], backup_user_ids: [ids.kofi, ids.lena] } });
     await acceptAgreement(db, ada, id, 1); await acceptAgreement(db, priya, id, 1);
-    res.setHeader('Set-Cookie', `vs=${encodeURIComponent(makeCookie(ids.priya))}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400${config.publicUrl.startsWith('https') ? '; Secure' : ''}`);
+    setSession(res, ids.priya, true);
     return { agreement_id: id };
   }));
   // "Viewing as": switch among the people of THIS agreement only (demo interaction, not authentication).
-  app.get('/api/demo/:id/people', demoOnly, wrap(async (req) => {
+  app.get('/api/demo/:id/people', demoSession, wrap(async (req) => {
     const { a } = await inAgreement(req);
     return (await db.query<any>(`SELECT u.id, u.name FROM users u JOIN memberships m ON m.user_id=u.id WHERE m.org_id IN ($1,$2) AND m.revoked_at IS NULL ORDER BY u.name`, [a.agency_org_id, a.client_org_id])).rows;
   }));
-  app.post('/api/demo/:id/view-as', demoOnly, wrap(async (req, res) => {
+  app.post('/api/demo/:id/view-as', demoSession, wrap(async (req, res) => {
     const { a } = await inAgreement(req); const { user_id } = z.object({ user_id: z.string() }).parse(req.body);
     const ok = (await db.query<any>(`SELECT 1 FROM memberships WHERE user_id=$1 AND org_id IN ($2,$3) AND revoked_at IS NULL`, [user_id, a.agency_org_id, a.client_org_id])).rows[0];
-    if (!ok) throw new HttpError(403, 'that person is not part of this agreement');
-    res.setHeader('Set-Cookie', `vs=${encodeURIComponent(makeCookie(user_id))}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400${config.publicUrl.startsWith('https') ? '; Secure' : ''}`);
+    if (!ok || !isDemoIdentity(user_id)) throw new HttpError(403, 'that person is not part of this agreement');
+    setSession(res, user_id, true);
     return { ok: true };
   }));
   // V2: no test clock, and NO global reset (it would wipe other visitors). A fresh agreement is created instead.

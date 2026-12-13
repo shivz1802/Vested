@@ -22,3 +22,5 @@ services:
       - { key: LLM_API_KEY, sync: false }          # free Gemini key from aistudio.google.com/apikey
       - { key: LLM_BASE_URL, value: "https://generativelanguage.googleapis.com/v1beta/openai" }
       - { key: LLM_MODEL, value: gemini-3.5-flash }
+      - { key: RESEND_API_KEY, sync: false }       # optional: magic-link sign-in + email notifications (missing => email off, demo only)
+      - { key: EMAIL_FROM, sync: false }           # optional: verified sender, e.g. "Vested <login@yourdomain.com>"

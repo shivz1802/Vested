@@ -19,8 +19,11 @@ const usd = (c) => money(c, 'USD');
 const curOf = (d) => (c) => money(c, d.terms.currency || 'USD');
 const dt = (s) => (s ? new Date(s).toISOString().replace('T', ' ').slice(0, 16) + ' UTC' : '—');
 const short = (s) => (s || '').slice(0, 8);
+// CSRF: the server sets a script-readable `vcsrf` cookie with the session; every state-changing request echoes it in a header.
+const csrf = () => (/(?:^|;\s*)vcsrf=([^;]+)/.exec(document.cookie) || [])[1] || '';
 const api = async (method, url, body) => {
-  const r = await fetch(url, { method, headers: { 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+  const headers = { 'content-type': 'application/json' }; if (method !== 'GET') headers['x-csrf-token'] = csrf();
+  const r = await fetch(url, { method, headers, body: body ? JSON.stringify(body) : undefined });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) { const e = new Error(j.error ? j.error + (j.details ? ': ' + j.details.join('; ') : '') : r.statusText); e.status = r.status; throw e; }
   return j;
@@ -51,7 +54,7 @@ function shell(...content) {
       ME ? h('div', { class: 'who' }, h('div', null, ME.user.name), ME.demo_visitor
         // A demo visitor's people exist only inside their own demo: switching to the global personas would lose the agreement.
         ? h('a', { href: '#/', title: 'To act as Ada, Priya, Grace or Marcus use "Viewing as" on the agreement or incident page', onclick: async (e) => { if (!confirm('Leave this demo? You will lose access to this agreement. To act as Grace or Marcus, use "Viewing as" on the agreement or incident page instead.')) { e.preventDefault(); return; } await api('POST', '/api/auth/logout'); ME = null; } }, 'Leave demo')
-        : h('a', { href: '#/login', onclick: async () => { await api('POST', '/api/auth/logout'); ME = null; } }, 'Switch user')) : h('a', { class: 'btn sm', href: '#/login' }, 'Open the demo')),
+        : h('a', { href: '#/login', onclick: async () => { await api('POST', '/api/auth/logout'); ME = null; } }, ME.demo_session ? 'Switch user' : 'Sign out')) : h('a', { class: 'btn sm', href: '#/login' }, CFG.demo_mode ? 'Open the demo' : 'Sign in')),
     h('main', null, ...content));
 }
 // Re-rendering the SAME route (after Skip 1 day, a vote, ...) keeps the scroll position; navigating to another route starts at the top.
@@ -98,9 +101,32 @@ function landing() {
 }
 
 // ---------- login ----------
+// Real sign-in: email magic link (no passwords). The link opens #/login?token=… and is exchanged once for a session.
+function emailSignIn() {
+  if (!CFG.email_login) return h('p', { class: 'small mut' }, 'Email sign-in is not configured on this deployment.');
+  const email = h('input', { type: 'email', placeholder: 'you@company.com', autocomplete: 'email', 'aria-label': 'Work email' });
+  const out = h('p', { class: 'small mut', 'aria-live': 'polite' });
+  const btn = h('button', { class: 'btn' }, 'Email me a link');
+  const send = async () => {
+    if (btn.disabled) return; if (!email.checkValidity() || !email.value) { email.focus(); return toast('Enter a valid email', true); }
+    setBusy(btn, true);
+    try { await api('POST', '/api/auth/magic-link', { email: email.value }); out.textContent = 'If that address has an account, a sign-in link is on its way. It works once, for 15 minutes.'; }
+    catch (e) { toast(e.message, true); } finally { setBusy(btn, false); }
+  };
+  btn.onclick = send; email.addEventListener('keydown', (e) => { if (e.key === 'Enter') send(); });
+  return h('div', { class: 'card', style: 'max-width:640px' }, h('h3', null, 'Sign in with email'), h('p', { class: 'small mut' }, 'We email you a one-time link. No passwords.'), email, h('div', { class: 'row', style: 'margin-top:8px' }, btn), out);
+}
+async function verifyLink(query) {
+  const token = new URLSearchParams(query).get('token');
+  history.replaceState(null, '', '#/login'); // keep the token out of history
+  try { await api('POST', '/api/auth/verify', { token }); ME = await api('GET', '/api/me'); location.hash = '#/dashboard'; }
+  catch (e) { mount(h('h1', null, 'Sign in'), h('div', { class: 'banner bad' }, e.message), emailSignIn()); }
+}
+
 function login() {
   const p = CFG.personas || [];
-  mount(h('h1', null, 'Open the demo'),
+  if (!CFG.demo_mode) return mount(h('h1', null, 'Sign in'), emailSignIn());
+  mount(h('h1', null, 'Open the demo'), emailSignIn(),
     h('div', { class: 'banner demo' }, 'DEMO MODE: pick a persona. These are seeded demo accounts (no passwords); this login does not exist in a real deployment.'),
     h('div', { style: 'max-width:640px' }, p.length ? p.map((x) => h('div', { class: 'persona' }, h('div', null, h('b', null, x.name), h('div', { class: 'small mut' }, x.title)),
       h('button', { class: 'btn sm', onclick: async (ev) => { const b = ev.currentTarget; if (b.disabled) return; setBusy(b, true); try { await api('POST', '/api/auth/demo-login', { email: x.email }); ME = await api('GET', '/api/me'); location.hash = '#/dashboard'; } catch (e) { toast(e.message, true); setBusy(b, false); } } }, 'Sign in'))) : h('p', null, 'Demo logins are disabled on this deployment.')),
@@ -353,7 +379,7 @@ async function route() {
     if (!ME) { try { ME = await api('GET', '/api/me'); } catch { ME = null; } }
     window.__me = ME?.user.id;
     if (!parts.length) return landing();
-    if (parts[0] === 'login') return login();
+    if (parts[0] === 'login') return new URLSearchParams(query).get('token') ? verifyLink(query) : login();
     if (!ME) { location.hash = '#/login'; return; }
     if (parts[0] === 'dashboard') return dashboard();
     if (parts[0] === 'new') return newAgreement();
