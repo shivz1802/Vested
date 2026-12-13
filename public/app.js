@@ -25,8 +25,15 @@ const api = async (method, url, body) => {
   if (!r.ok) { const e = new Error(j.error ? j.error + (j.details ? ': ' + j.details.join('; ') : '') : r.statusText); e.status = r.status; throw e; }
   return j;
 };
-const toast = (m, bad) => { const t = h('div', { class: 'toast', style: bad ? 'background:#7f1d1d' : '' }, m); document.body.append(t); setTimeout(() => t.remove(), 5000); };
-const act = (fn, okMsg) => async (ev) => { const b = ev.currentTarget; b.disabled = true; try { const r = await fn(); if (okMsg) toast(okMsg); await route(); return r; } catch (e) { toast(e.message, true); b.disabled = false; } };
+// Stacked, typed, dismissible toasts (click or Esc). The container is a live region so screen readers announce them.
+const toasts = h('div', { class: 'toasts', 'aria-live': 'polite' });
+document.body.append(toasts);
+const dismiss = (t) => { t.classList.add('out'); setTimeout(() => t.remove(), 160); };
+const toast = (m, bad) => { const t = h('div', { class: 'toast' + (bad ? ' bad' : ''), role: bad ? 'alert' : 'status', onclick: () => dismiss(t) }, m); toasts.append(t); while (toasts.children.length > 4) toasts.firstChild.remove(); setTimeout(() => t.isConnected && dismiss(t), bad ? 7000 : 4000); };
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') [...toasts.children].forEach(dismiss); });
+// Busy state: blocks double clicks (a second "Start demo"/"Authorize" click used to create duplicate work) and shows a spinner.
+const setBusy = (b, on) => { b.classList.toggle('busy', on); b.disabled = on; if (on) b.setAttribute('aria-busy', 'true'); else b.removeAttribute('aria-busy'); };
+const act = (fn, okMsg) => async (ev) => { const b = ev.currentTarget; if (b.disabled) return; setBusy(b, true); try { const r = await fn(); if (okMsg) toast(okMsg); await route(); return r; } catch (e) { toast(e.message, true); setBusy(b, false); } };
 const STATE_LABEL = { PENDING: 'Pending', PROVISIONALLY_HEALTHY: 'Provisionally healthy', BILLABLE: 'Billable', INCIDENT_PAUSED: 'Incident paused', UNDER_REVIEW: 'Under review', EXCLUDED_CONFIRMED_DEFECT: 'Excluded (confirmed defect)', BILLABLE_AFTER_REVIEW: 'Billable after review', METER_SUBMITTED: 'Meter submitted', INVOICED: 'Invoiced', PAID: 'Paid', CREDITED: 'Credited' };
 const tile = (k, v, cls = '') => h('div', { class: 'tile ' + cls }, h('div', { class: 'k' }, k), h('div', { class: 'v' }, v));
 const chip = (t, cls) => h('span', { class: 'chip ' + (cls || (['ACTIVE', 'AUTHORIZED', 'COMPLETED', 'PAID'].includes(t) ? 'ok' : ['REQUIRES_ATTENTION', 'CANCELLED'].includes(t) ? 'bad' : '')) }, String(t).replaceAll('_', ' '));
@@ -39,6 +46,7 @@ function shell(...content) {
   const nav = ME ? h('nav', null, h('a', { href: '#/dashboard' }, 'Agreements'), isAgencyAdmin && h('a', { href: '#/new' }, 'New agreement')) : null;
   return h('div', null,
     h('header', { class: 'top' }, h('a', { class: 'logo', href: '#/' }, svg('M8 10l8 14 8-14'), 'Vested'), nav, h('div', { class: 'sp' }),
+      themeToggle(),
       CFG.demo_mode && h('span', { class: 'chip demo' }, 'DEMO MODE · STRIPE SANDBOX'),
       ME ? h('div', { class: 'who' }, h('div', null, ME.user.name), ME.demo_visitor
         // A demo visitor's people exist only inside their own demo: switching to the global personas would lose the agreement.
@@ -46,19 +54,32 @@ function shell(...content) {
         : h('a', { href: '#/login', onclick: async () => { await api('POST', '/api/auth/logout'); ME = null; } }, 'Switch user')) : h('a', { class: 'btn sm', href: '#/login' }, 'Open the demo')),
     h('main', null, ...content));
 }
-const mount = (...c) => { $app.replaceChildren(shell(...c)); window.scrollTo(0, 0); };
+// Re-rendering the SAME route (after Skip 1 day, a vote, ...) keeps the scroll position; navigating to another route starts at the top.
+let lastRoute = null, atTop = true;
+const mount = (...c) => { const y = window.scrollY; $app.replaceChildren(shell(...c)); window.scrollTo(0, atTop ? 0 : y); atTop = false; };
+const skeleton = () => mount(h('div', { class: 'skel t' }), h('div', { class: 'grid g6' }, Array.from({ length: 6 }, () => h('div', { class: 'skel tile' }))), h('div', { class: 'skel c' }));
+const ns = 'http://www.w3.org/2000/svg';
+const sv = (cls, kids) => { const e = document.createElementNS(ns, 'svg'); e.setAttribute('viewBox', '0 0 24 24'); e.setAttribute('aria-hidden', 'true'); e.setAttribute('class', cls); kids.forEach(([tag, a]) => { const k = document.createElementNS(ns, tag); for (const [n, v] of Object.entries(a)) k.setAttribute(n, v); e.append(k); }); return e; };
+function themeToggle() {
+  const label = () => (window.vestedTheme.get() === 'dark' ? 'Switch to light mode' : 'Switch to dark mode');
+  const b = h('button', { class: 'theme-toggle', type: 'button', title: label(), 'aria-label': label(), onclick: () => { window.vestedTheme.toggle(); b.title = label(); b.setAttribute('aria-label', label()); } },
+    sv('sun', [['circle', { cx: 12, cy: 12, r: 4 }], ['path', { d: 'M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4' }]]),
+    sv('moon', [['path', { d: 'M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z' }]]));
+  return b;
+}
 
 // ---------- landing ----------
 function landing() {
   const ribbon = Array.from({ length: 30 }, (_, i) => h('div', { class: i >= 9 && i < 12 ? 'st-EXCLUDED_CONFIRMED_DEFECT' : 'st-BILLABLE' }));
-  const demoCur = h('select', { style: 'width:auto' }, (CFG.currencies || ['USD']).map((c) => h('option', { value: c }, c)));
+  const demoCur = h('select', { style: 'width:auto', 'aria-label': 'Billing currency' }, (CFG.currencies || ['USD']).map((c) => h('option', { value: c }, c)));
+  const startBtn = h('button', { class: 'btn', onclick: async (ev) => { const b = ev.currentTarget; if (b.disabled) return; setBusy(b, true); try { const r = await api('POST', '/api/demo/start', { currency: demoCur.value }); ME = await api('GET', '/api/me'); location.hash = `#/agreements/${r.agreement_id}`; } catch (e) { toast(e.message, true); setBusy(b, false); } } }, 'Start demo');
   mount(
     h('section', { class: 'hero' },
       h('div', null,
         h('div', { class: 'chip' }, 'Reliability-earned billing for AI-first agencies'),
         h('h1', null, 'Code ', h('em', null, 'earns'), ' its fee.'),
         h('p', null, 'AI agencies ship changes in hours, but clients are asked to pay before the code has any production record. Vested turns every production change into a 30-day reliability agreement: the fee accrues one healthy day at a time, and days lost to a confirmed defect are never billed.'),
-        h('div', { class: 'row', style: 'margin-top:22px' }, h('button', { class: 'btn', onclick: async () => { try { const r = await api('POST', '/api/demo/start', { currency: demoCur.value }); ME = await api('GET', '/api/me'); location.hash = `#/agreements/${r.agreement_id}`; } catch (e) { toast(e.message, true); } } }, 'Start demo'),
+        h('div', { class: 'row', style: 'margin-top:22px' }, startBtn,
           h('label', { class: 'small', style: 'display:inline-flex;gap:6px;align-items:center' }, 'Billing currency', demoCur), h('a', { class: 'btn ghost', href: '#how' }, 'How it works'))),
       h('div', { class: 'card' }, h('div', { class: 'small mut', style: 'margin-bottom:10px' }, 'PR-214 · New subscription-pricing engine · $3,000 maximum'), h('div', { class: 'ribbon' }, ribbon),
         h('div', { class: 'row', style: 'justify-content:space-between;margin-top:14px' },
@@ -82,7 +103,7 @@ function login() {
   mount(h('h1', null, 'Open the demo'),
     h('div', { class: 'banner demo' }, 'DEMO MODE: pick a persona. These are seeded demo accounts (no passwords); this login does not exist in a real deployment.'),
     h('div', { style: 'max-width:640px' }, p.length ? p.map((x) => h('div', { class: 'persona' }, h('div', null, h('b', null, x.name), h('div', { class: 'small mut' }, x.title)),
-      h('button', { class: 'btn sm', onclick: async () => { try { await api('POST', '/api/auth/demo-login', { email: x.email }); ME = await api('GET', '/api/me'); location.hash = '#/dashboard'; } catch (e) { toast(e.message, true); } } }, 'Sign in'))) : h('p', null, 'Demo logins are disabled on this deployment.')),
+      h('button', { class: 'btn sm', onclick: async (ev) => { const b = ev.currentTarget; if (b.disabled) return; setBusy(b, true); try { await api('POST', '/api/auth/demo-login', { email: x.email }); ME = await api('GET', '/api/me'); location.hash = '#/dashboard'; } catch (e) { toast(e.message, true); setBusy(b, false); } } }, 'Sign in'))) : h('p', null, 'Demo logins are disabled on this deployment.')),
     h('p', { class: 'small mut' }, 'Suggested order: Ada (agency) proposes and accepts → Priya (client) accepts and authorizes payment in Stripe Checkout → deploy and advance the simulated clock → Grace + Marcus adjudicate the incident.'));
 }
 
@@ -115,7 +136,7 @@ async function newAgreement() {
   const parseCents = (s) => { const m = /^\s*(\d{1,7})(?:\.(\d{1,2}))?\s*$/.exec(s); return m ? Number(m[1]) * 100 + Number((m[2] || '0').padEnd(2, '0')) : null; };
   const preview = h('div', { class: 'small mut' });
   const cur = h('select', null, (CFG.currencies || ['USD']).map((c) => h('option', { value: c, selected: c === (T?.currency || 'USD') }, c)));
-  const upd = () => { const c = parseCents(f.fee.value), m = (x) => money(x, cur.value); preview.textContent = c ? `Daily accrual ≈ ${m(Math.floor(c / 30))} × 30 days. The server computes the exact allocation so the 30 days sum to exactly ${m(c)}.` : 'Enter a valid amount'; };
+  const upd = () => { const c = parseCents(f.fee.value), m = (x) => money(x, cur.value); f.fee.setAttribute('aria-invalid', c ? 'false' : 'true'); preview.classList.toggle('err', !c); preview.textContent = c ? `Daily accrual ≈ ${m(Math.floor(c / 30))} × 30 days. The server computes the exact allocation so the 30 days sum to exactly ${m(c)}.` : 'Enter a valid amount'; };
   const clientSel = h('select', null, dir.clients.map((c) => h('option', { value: c.id, selected: T && c.id === T.client_org_id }, `${c.name} (${c.country})${c.payment_health !== 'OK' ? ' — payment requires attention' : ''}`)));
   const sevBoxes = ['SEV1', 'SEV2', 'SEV3', 'SEV4'].map((s) => { const c = h('input', { type: 'checkbox', style: 'width:auto' }); c.checked = T ? T.qualifying_severities.includes(s) : s !== 'SEV4'; c.dataset.sev = s; return c; });
   const mode = h('select', null, h('option', { value: 'DUAL_TECH_LEADS' }, 'Dual technical-lead approval (one from each party)'), h('option', { value: 'NAMED_REVIEWER' }, 'Named independent reviewer'));
@@ -129,7 +150,7 @@ async function newAgreement() {
   const commit = h('select', null, (repo.commits || []).map((c) => h('option', { value: c.sha, selected: T && c.sha === T.accepted_commit_sha }, `${short(c.sha)} · ${c.message.split('\n')[0]}`)));
   const excl = h('textarea', null, (T?.exclusions || []).join('\n')); const def = h('textarea', null, T?.covered_defect_definition || '');
   const submit = h('button', { class: 'btn', onclick: act(async () => {
-    const cents = parseCents(f.fee.value); if (!cents) throw new Error('invalid fee');
+    const cents = parseCents(f.fee.value); if (!cents) { f.fee.focus(); throw new Error('Enter a valid maximum fee, e.g. 3000.00'); }
     const body = { client_org_id: clientSel.value, repository_id: repo.id, pr_ref: f.pr.value, target_branch: f.branch.value, title: f.title.value, accepted_commit_sha: commit.value, production_deployment_ref: f.dep.value, max_fee_cents: cents, currency: cur.value,
       health_criteria: { services: f.svc.value.split(',').map((s) => s.trim()).filter(Boolean), max_error_rate: Number(f.err.value) / 100, max_p95_ms: Number(f.p95.value), require_checks_pass: true, min_observations_per_day: Number(f.minobs.value), grace_hours: Number(f.grace.value) },
       qualifying_severities: sevBoxes.filter((c) => c.checked).map((c) => c.dataset.sev), covered_defect_definition: def.value, exclusions: excl.value.split('\n').map((s) => s.trim()).filter(Boolean),
@@ -148,6 +169,9 @@ async function newAgreement() {
       h('label', null, 'Reviewer configuration'), mode, dualBox, namedBox, h('p', { class: 'small mut' }, 'AI can investigate but can never approve or reject a defect.')),
     submit);
   upd(); f.fee.addEventListener('input', upd); cur.addEventListener('change', upd);
+  // Enter in any single-line field submits; the first field is focused on open. Failed submits keep everything typed (no re-render on error).
+  $app.querySelectorAll('input:not([type=checkbox]):not([disabled])').forEach((i) => i.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submit.click(); } }));
+  (f.pr || f.title).focus({ preventScroll: true });
 }
 
 // ---------- agreement detail ----------
@@ -177,7 +201,7 @@ async function agreementPage(id, query) {
     h('div', { class: 'card' }, h('h2', null, 'Reliability timeline'), d.days.length ? null : h('p', { class: 'mut' }, 'The 30-day window starts only when the agreement is mutually accepted, payment is authorized (verified by webhook) and the accepted commit is deployed to production.'),
       h('div', { class: 'days' }, cells), h('div', { class: 'legend' }, legendStates.map((s) => h('span', null, h('i', { class: 'st-' + s }), STATE_LABEL[s]))),
       sel && h('div', { class: 'note' }, h('b', null, `Day ${sel.day_index}: ${STATE_LABEL[sel.state]} · ${usd(sel.amount_cents)}`), h('div', { class: 'small' }, `${dt(sel.window_start)} → ${dt(sel.window_end)} · health ${sel.health || '—'}`), h('div', { class: 'small' }, sel.state_reason || ''))),
-    h('div', { class: 'tabs' }, ['overview', 'incidents', 'billing', 'audit'].map((t) => h('button', { class: TAB === t ? 'on' : '', onclick: () => { TAB = t; route(); } }, { overview: 'Terms & acceptance', incidents: 'Incidents', billing: 'Billing & Stripe', audit: 'Audit log' }[t]))),
+    h('div', { class: 'tabs', role: 'tablist' }, ['overview', 'incidents', 'billing', 'audit'].map((t) => h('button', { class: TAB === t ? 'on' : '', role: 'tab', 'aria-selected': String(TAB === t), onclick: () => { TAB = t; route(); } }, { overview: 'Terms & acceptance', incidents: 'Incidents', billing: 'Billing & Stripe', audit: 'Audit log' }[t]))),
     TAB === 'overview' ? termsTab(d) : TAB === 'incidents' ? incidentsTab(d) : TAB === 'billing' ? billingTab(d, id) : auditTab(d));
 }
 
@@ -190,8 +214,8 @@ function actions(d, id) {
   if (a.status === 'ACCEPTED' && d.my_party === 'client' && ['NONE', 'CHECKOUT_PENDING'].includes(a.payment_status)) el.push(h('button', { class: 'btn warn', onclick: act(async () => { const r = await api('POST', `/api/agreements/${id}/checkout`); location.href = r.url; }) }, 'Authorize payment method · Stripe Checkout'));
   if (a.payment_status === 'REQUIRES_ATTENTION' && d.my_party === 'client') el.push(h('button', { class: 'btn danger', onclick: act(async () => { const r = await api('POST', `/api/agreements/${id}/payment-recovery`); location.href = r.url; }) }, 'Update payment method'));
   if (a.payment_status === 'CHECKOUT_PENDING') el.push(h('span', { class: 'small mut' }, 'Waiting for Stripe’s signed webhook (a redirect alone does not authorize anything)…'));
-  if (a.final_payment === 'PAID') el.push(h('span', { class: 'chip', style: 'background:#0a7d3c;color:#fff;font-size:15px' }, `Paid ✓ ${usd(a.final_amount_cents)}`));
-  else if (a.final_payment === 'FAILED') el.push(h('span', { class: 'chip', style: 'background:#b3261e;color:#fff' }, 'Payment failed. Earnings are still owed; client notified.'));
+  if (a.final_payment === 'PAID') el.push(h('span', { class: 'chip final-paid' }, `Paid ✓ ${usd(a.final_amount_cents)}`));
+  else if (a.final_payment === 'FAILED') el.push(h('span', { class: 'chip final-fail' }, 'Payment failed. Earnings are still owed; client notified.'));
   else if (a.final_payment === 'CLOSING') el.push(h('span', { class: 'small mut' }, 'Final invoice created; waiting for Stripe’s invoice.paid webhook…'));
   else if ((a.status === 'ACTIVE' || a.status === 'COMPLETED') && (d.my_party === 'agency' || d.my_party === 'client')) {
     const rec = d.billing.reconciliation;
@@ -207,10 +231,10 @@ function actions(d, id) {
     if (a.status === 'ACTIVE' || a.status === 'COMPLETED') {
       const skip = (label, body, msg) => h('button', { class: 'btn sm warn', onclick: act(() => api('POST', `/api/demo/${id}/advance`, body), msg) }, label);
       const cur = Math.max(0, Math.round((new Date(a.now) - new Date(a.activated_at)) / 86400000));
-      demo.push(h('span', { class: 'small', style: 'color:#fff' }, `Day ${Math.min(cur, 30)} of 30`));
+      demo.push(h('span', { class: 'demo-day' }, `Day ${Math.min(cur, 30)} of 30`));
       demo.push(skip('Skip 1 day', { by: 1 }, 'Skipped 1 day'), skip('Skip to day 10', { through_day: 10, at_day_start: true }, 'Skipped to day 10'), skip('Skip to end', { through_day: 30 }, 'Skipped to day 30 + 24h report window'));
       demo.push(h('button', { class: 'btn sm warn', onclick: act(() => api('POST', `/api/demo/${id}/fix-deployed`), 'Fix deployed: billing restarts') }, 'Fix deployed'));
-      demo.push(h('button', { class: 'btn sm ghost', style: 'color:#fff;border-color:#fff', onclick: act(() => api('POST', `/api/demo/${id}/process-outbox`), 'Outbox processed') }, 'Send usage to Stripe now'));
+      demo.push(h('button', { class: 'btn sm ghost on-dark', onclick: act(() => api('POST', `/api/demo/${id}/process-outbox`), 'Outbox processed') }, 'Send usage to Stripe now'));
     }
     if (demo.length) el.push(h('div', { class: 'demobar' }, h('span', { class: 'chip demo' }, 'DEMO CONTROLS · monitoring & repo data are SIMULATED'), ...demo));
   }
@@ -218,9 +242,11 @@ function actions(d, id) {
 }
 
 /** Demo persona switcher scoped to ONE demo agreement (its own Ada/Priya/Grace/Marcus). Never leaves the visitor's space. */
+const PEOPLE = new Map(); // one request per demo agreement, not one per render
 function viewAs(agreementId, myUserId) {
   const sel = h('select', { onchange: async (e) => { try { await api('POST', `/api/demo/${agreementId}/view-as`, { user_id: e.target.value }); ME = await api('GET', '/api/me'); route(); } catch (x) { toast(x.message, true); } } });
-  api('GET', `/api/demo/${agreementId}/people`).then((ppl) => ppl.forEach((x) => sel.append(h('option', { value: x.id, selected: x.id === myUserId }, x.name)))).catch(() => {});
+  if (!PEOPLE.has(agreementId)) PEOPLE.set(agreementId, api('GET', `/api/demo/${agreementId}/people`).catch((e) => { PEOPLE.delete(agreementId); throw e; }));
+  PEOPLE.get(agreementId).then((ppl) => ppl.forEach((x) => sel.append(h('option', { value: x.id, selected: x.id === myUserId }, x.name)))).catch(() => {});
   return h('label', { class: 'small' }, 'Viewing as: ', sel);
 }
 
@@ -299,7 +325,7 @@ function adjudication(d, ag, incId) {
   const excl = ag.affected_days.reduce((t, x) => t + x.amount_cents, 0);
   const btn = (outcome, cls, text) => h('button', { class: 'btn ' + cls, onclick: act(() => api('POST', `/api/incidents/${incId}/review`, { agreement_id: ag.agreement_id, outcome, note: note.value || undefined }), 'Decision recorded') }, text);
   const tone = (o) => (o === 'CONFIRMED_COVERED_DEFECT' ? 'bad' : o === 'NOT_COVERED' ? 'ok' : 'warn');
-  return h('div', { class: 'card', style: 'background:#fffdf6' },
+  return h('div', { class: 'card adj' },
     h('div', { class: 'row', style: 'justify-content:space-between' }, h('b', null, `Agreement ${short(ag.agreement_id)}…`), chip(ag.review_status, tone(ag.review_status))),
     h('p', { class: 'small' }, h('b', null, 'Covered defect: '), ag.covered_defect_definition), h('p', { class: 'small' }, h('b', null, 'Exclusions: '), ag.exclusions.join('; ')),
     h('p', { class: 'small' }, `Required approvals: ${ag.required_approvals} (${ag.reviewer_mode === 'DUAL_TECH_LEADS' ? 'both technical leads' : 'named independent reviewer'}). Affected days: ${ag.affected_days.map((x) => 'D' + x.day_index).join(', ') || 'none'} = ${money(excl, ag.currency)}. Confirming excludes these days permanently; ruling not-covered releases them to billable.`),
@@ -311,7 +337,9 @@ function adjudication(d, ag, incId) {
 // ---------- router ----------
 async function route() {
   const [path, query = ''] = location.hash.slice(1).split('?'); const parts = path.split('/').filter(Boolean);
+  const navigating = path !== lastRoute; lastRoute = path; if (navigating) atTop = true;
   try {
+    if (navigating && ME && ['dashboard', 'agreements', 'incidents'].includes(parts[0])) skeleton(); // instant feedback instead of a blank screen
     if (!ME) { try { ME = await api('GET', '/api/me'); } catch { ME = null; } }
     window.__me = ME?.user.id;
     if (!parts.length) return landing();
