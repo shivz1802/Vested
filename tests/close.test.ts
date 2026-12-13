@@ -114,3 +114,15 @@ describe('V2 Close and charge', () => {
     expect((await closeStatus(c.db, c.stripe, await P(c, IDS.ada), a.id)).can_close).toBe(false);
   });
 });
+
+describe('Close and charge: the planned subscription cancellation is not an alarm', () => {
+  it('subscription.deleted after Close keeps payment status and raises no SUBSCRIPTION_CANCELLED notice', async () => {
+    const a = await toEnd(true);
+    await closeAndCharge(c.db, c.stripe, await P(c, IDS.ada), a.id);
+    await deliver(c, evt(c, 'customer.subscription.deleted', { id: a.subId, customer: a.cust, status: 'canceled' }));
+    const ag = await agr(a.id);
+    expect(ag.payment_status).not.toBe('CANCELLED'); expect(ag.final_payment).toBe('CLOSING');
+    expect((await c.db.query<any>(`SELECT count(*)::int n FROM notifications WHERE kind='SUBSCRIPTION_CANCELLED'`)).rows[0].n).toBe(0);
+    expect((await c.db.query<any>(`SELECT count(*)::int n FROM audit_log WHERE action='SUBSCRIPTION_ENDED_BY_CLOSE'`)).rows[0].n).toBe(1);
+  });
+});

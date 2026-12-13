@@ -94,6 +94,8 @@ async function dispatch(q: Queryable, ev: StripeEvent, pre: any) {
       const status = ev.type === 'customer.subscription.deleted' ? 'canceled' : o.status;
       const applied = await upsertSub(q, ev, a, { id: o.id, status, customer: custId, default_payment_method: typeof o.default_payment_method === 'string' ? o.default_payment_method : null, current_period_start: o.current_period_start, current_period_end: o.current_period_end });
       if (!applied) return;
+      // Close and charge cancels the subscription on purpose (invoice_now); that is the planned end, not an alarm.
+      if (status === 'canceled' && a.final_payment && a.final_payment !== 'NONE') { await audit(q, 'stripe', 'SUBSCRIPTION_ENDED_BY_CLOSE', 'stripe_subscription', o.id, a.id, {}); return; }
       if (status === 'canceled') { await q.query(`UPDATE agreements SET payment_status='CANCELLED' WHERE id=$1`, [a.id]); await notify(q, a, 'SUBSCRIPTION_CANCELLED', 'Billing subscription cancelled. Earned fees are preserved; new usage will not be submitted.'); await audit(q, 'stripe', 'SUBSCRIPTION_CANCELLED', 'agreement', a.id, a.id, {}); }
       else if (['past_due', 'unpaid'].includes(status)) { await q.query(`UPDATE agreements SET payment_status='REQUIRES_ATTENTION' WHERE id=$1 AND payment_status='AUTHORIZED'`, [a.id]); }
       else if (status === 'active') await q.query(`UPDATE agreements SET payment_status='AUTHORIZED' WHERE id=$1 AND payment_status='REQUIRES_ATTENTION'`, [a.id]); // recovery only; never first-time authorization
