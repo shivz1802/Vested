@@ -2,7 +2,9 @@
 
 Reliability-earned billing for AI-first software agencies. Each production change gets a 30-day reliability agreement; a healthy UTC day earns 1/30 of the agreed maximum, a confirmed covered-defect day is never billed, and earned usage is metered to Stripe and invoiced monthly.
 
-> **Honest status (read this first).** Built and tested in an environment with **no Stripe sandbox key, no Anthropic key and no hosting account**. So: the deterministic engine, database, tenant isolation, webhook handling, outbox, evidence validator and UI are implemented and covered by automated tests; **the live Stripe flow, the real-model AI run and the public deployment were NOT performed or verified.** See "Implemented vs mocked" and `docs/RISK_REGISTER.md`.
+**Live demo:** https://vested-dlow.onrender.com (Render free tier + Neon Postgres; sleeps when idle, the first request can take ~50 s). Stripe is **test mode only**.
+
+> **Status.** The billing engine, tenant isolation, webhooks, outbox, evidence validator and UI are implemented and covered by 116 automated tests. The AI investigator has been run against a real model (Gemini) and the Stripe flow against the real sandbox (meter, price, a collected $2,700 invoice, a declined-card path). The app is deployed publicly. Still **not** verified: a real browser Checkout entry of the test card followed by live `invoice.paid` delivery to the public URL. See "Implemented vs mocked" and `docs/RISK_REGISTER.md`.
 
 ## Run locally
 ```bash
@@ -20,11 +22,14 @@ To run the whole test suite on a real PostgreSQL server instead of PGlite: `dock
 2. `STRIPE_SECRET_KEY=sk_test_…` in `.env`, then `npm run stripe:setup` — creates (idempotently) meter `vested_earned_cents` (SUM), a product and a $0.01/unit metered monthly price.
 3. Create a webhook endpoint `https://<public-url>/api/stripe/webhook` (or `stripe listen --forward-to localhost:3000/api/stripe/webhook`) subscribed to: `checkout.session.completed`, `checkout.session.expired`, `invoice.finalized`, `invoice.paid`, `invoice.payment_failed`, `customer.subscription.created|updated|deleted`. Put its signing secret in `STRIPE_WEBHOOK_SECRET`.
 4. `npm run stripe:integration` runs a live check (catalog, customer + test clock, meter event, duplicate identifier, summaries). **Run it and read the output before claiming metering works.**
-5. Confirm with the mentor that **Billing Meters** (implemented) rather than Metronome is expected.
-6. Test cards: `4242 4242 4242 4242` (success), `4000 0000 0000 0341` (attaches, then fails charges → exercises payment-failure flow), `4000 0025 0000 3155` (3DS).
+5. Test cards: `4242 4242 4242 4242` (success), `4000 0000 0000 0341` (attaches, then fails charges → exercises payment-failure flow), `4000 0025 0000 3155` (3DS).
 
 ## AI investigator
-`ANTHROPIC_API_KEY` + optional `AI_MODEL` (default `claude-sonnet-5-5`). Without a key the "Run AI investigation" button returns a 503 — there is deliberately **no canned fallback report**.
+Works with any of:
+- **Gemini (free):** `LLM_API_KEY` (from aistudio.google.com/apikey), `LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai`, `LLM_MODEL=gemini-3.5-flash`. Used when `ANTHROPIC_API_KEY` is empty. Transient 429/500/503 are retried with backoff.
+- **Anthropic:** `ANTHROPIC_API_KEY` + optional `AI_MODEL` (default `claude-sonnet-5-5`).
+
+Without any key the "Run AI investigation" button returns a 503: there is deliberately **no canned fallback report**. The model only advises: every citation (commit, file and lines, test, log, deployment) is re-checked by the backend against retrieved evidence, injection-like text in evidence is ignored and reported, at least two competing hypotheses are requested, and displayed confidence is capped. Only the owning agency can run it; the contractual decision stays with the human reviewers.
 
 ## Deploy (free: Render + Neon + Gemini + Stripe sandbox)
 `render.yaml` is a free-tier blueprint (the image was built and booted locally in production mode against Postgres: health OK, demo start OK, ~165 MB RAM).
@@ -33,28 +38,32 @@ To run the whole test suite on a real PostgreSQL server instead of PGlite: `dock
 3. **Stripe webhook**: create an endpoint `PUBLIC_URL/api/stripe/webhook` (events listed above) in the Stripe *test* dashboard; put its signing secret into Render's `STRIPE_WEBHOOK_SECRET` and redeploy.
 4. Free instances sleep after ~15 min idle (first request wakes in ~50 s). Open the site once before presenting, or ping `/api/health` every 10 min with a free monitor (UptimeRobot).
 
-## Demo reset
-`POST /api/demo/reset` (DEMO_MODE only) truncates all app tables and re-seeds orgs/users/repo; or delete `./.data`. Stripe sandbox objects are not deleted (customers are created per agreement). No manual DB edits are ever needed.
+## Demo data
+Each **Start demo** creates an isolated visitor space (its own orgs, people, repo and agreement), so visitors never share state and no global reset is needed. Locally you can also delete `./.data`. Stripe sandbox objects are not deleted (a customer is created per agreement).
 
-## 90-second demo walkthrough
-1. **Landing** → *Open the demo*. Sign in as **Ada** (agency admin) → *New agreement* → the form is pre-filled with the Northstar scenario ($3,000, PR-214, commit `df322e8e`, dual tech-lead reviewers Grace + Marcus) → *Create* → *Accept as agency*. (0:15)
-2. Switch user → **Priya** (client admin) → open the agreement → *Accept as client* → **Authorize payment method · Stripe Checkout** → pay with `4242…`. Return to Vested: the page waits for the signed webhook, then shows payment `AUTHORIZED`. (0:35)
-3. Orange **DEMO CONTROLS**: *Deploy accepted commit to production* → *Advance through day 10*: a SEV2 incident opens and days 10+ turn amber (paused for this change only). (0:45)
-4. *Advance through day 13* (remediation deployed, incident resolved with verified checks). Open **INC-001** → *Run AI investigation*: source-linked finding (expected: `src/pricing.ts` lines ~33–36, `>` vs `>=` — depends on the live model), failing test, logs, deployment sequence, competing hypotheses, confidence — every citation validated. (1:05)
-5. Sign in as **Grace** → *Confirm covered defect* (one approval ≠ done) → **Marcus** → *Confirm*. Days 10–12 turn red-striped (excluded). (1:15)
-6. *Advance to end of period* → *Send usage to Stripe now*: ledger **$2,700**, 27 meter events, reconciliation matches; *Generate preview* (labelled "not a charge"); *Advance Stripe test clock (+32d)*; wait for the `invoice.paid` webhook → days flip to **PAID**; open the customer/invoice in the Stripe Dashboard. (1:30)
+## Demo walkthrough
+1. **Landing** → *Start demo*. You enter as **Priya** (client admin) on an agreement already accepted by both sides.
+2. **Authorize payment method · Stripe Checkout** → pay with `4242 4242 4242 4242` (any future expiry, any CVC). Back in Vested the page waits for the signed webhook, then shows payment `AUTHORIZED`.
+3. Orange **DEMO CONTROLS**: *Deploy accepted commit to production* → *Advance through day 10*: a SEV2 incident (INC-001, EUR checkout amount mismatch) opens and the affected days turn amber (paused for this change only).
+4. Switch to **Ada** (agency) via *Viewing as* → open **INC-001** → *Run AI investigation*: source-linked finding (`src/pricing/convert.ts` lines 40-42, `Math.floor` instead of rounding), failing test, logs, deployment sequence, competing hypotheses, missing evidence, capped confidence, injection attempt flagged. Every citation is marked verified.
+5. Sign in as **Grace** (agency tech lead) → *Confirm covered defect* (one approval is not enough) → **Marcus** (client tech lead) → *Confirm*. The affected days turn red-striped (excluded).
+6. *Fix deployed*, then advance to the end of the period.
+7. **Close and charge** (locked until the window is over, no incident is undecided, and Stripe's meter count equals the ledger): **$2,700** is charged once, and days flip to **PAID** only after the matching `invoice.paid` webhook.
 
 ## Implemented vs mocked
 | Area | Status |
 |---|---|
-| Pricing engine, UTC windows, health states, day state machine, audit log, append-only ledger, DB-enforced cap | ✅ implemented, unit + DB tested |
+| Pricing engine (exact R2 split, remainder to first days), UTC windows, health states, day state machine, audit log, append-only ledger, DB-enforced cap | ✅ implemented, unit + DB tested |
 | Agreement versioning, dual acceptance, immutable terms, activation gate (accept + verified payment + matching deployment) | ✅ tested |
 | Incident pausing scoped per change; human adjudication (dual / named reviewer), reviewer revocation, credits | ✅ tested |
-| AI investigation: prompt, redaction, forced-tool output, evidence validator, injection fencing | ✅ code + validator tested with a **scripted** LLM; ⚠️ real-model run **not performed** |
-| Stripe: catalog, Checkout, webhooks (signature, idempotency, out-of-order), outbox, meter events, reconcile, preview, credit note, setup-session recovery, test clock | ✅ implemented; tested against **FakeStripe**; ⚠️ **never run against Stripe** |
-| Real sandbox payment verified by webhook / invoice paid / Dashboard match | ❌ **not verified** |
-| Public deployment | ❌ **not deployed** |
-| Production monitoring, CI, deployment events, repository | 🟡 **fixtures** (seeded repo `northstar-billing`, `DEMO_FIXTURE` telemetry) |
-| Auth | 🟡 demo personas only |
+| UNKNOWN-day (no telemetry) reviewer routing with 7-day escalation to a single reviewer | ✅ tested |
+| AI investigation: prompt, redaction, forced-tool output, evidence validator, injection fencing | ✅ tested with a scripted LLM **and run against real Gemini** (validated report, competing hypotheses, injection flagged) |
+| Stripe: catalog, Checkout, webhooks (signature, idempotency, out-of-order), outbox, meter events (`vested_<agreement>_<day>`), count gate, Close and charge | ✅ implemented; tested against FakeStripe **and the real sandbox** ($2,700 invoice collected; declined card leaves the invoice open; Checkout session creation) |
+| Public deployment (Render free + Neon + Gemini) | ✅ live; health and Start demo verified |
+| Real browser Checkout entry of the test card + live `invoice.paid` webhook to the public URL | 🟡 not yet verified end to end |
+| Production monitoring, CI, deployment events, repository | 🟡 **fixtures** (seeded repo `northstar-billing`, labelled simulated telemetry) |
+| Auth | 🟡 demo personas only (switching is a demo interaction, not authentication) |
+| Separate named backup reviewer; auto-escalation of coverage votes after a deadline | ❌ not built (UNKNOWN days do escalate) |
+| Load / race test and XSS scan against the deployed build | ❌ not done (XSS escaping and tenant isolation are covered by tests) |
 | Multi-agency Stripe onboarding / Connect / escrow / payouts | ❌ deliberately not built |
 | Email/Slack notifications, file upload, GitHub App, multi-currency | ❌ not built (in-app notifications only) |
