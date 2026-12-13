@@ -19,9 +19,16 @@ export async function handleWebhook(db: Db, stripe: StripeGateway, raw: Buffer, 
   if (!HANDLED.includes(ev.type)) { await db.query(`UPDATE stripe_webhook_events SET status='PROCESSED', processed_at=now() WHERE event_id=$1`, [ev.id]); return { status: 'ignored' }; }
   try {
     const pre = await prefetch(stripe, ev);
-    await db.tx((q) => dispatch(q, ev, pre));
-    await db.query(`UPDATE stripe_webhook_events SET status='PROCESSED', processed_at=now(), last_error=NULL WHERE event_id=$1`, [ev.id]);
-    return { status: 'processed' };
+    // Lock the event row for the whole dispatch: two concurrent deliveries of the same event serialize here, and the
+    // second sees PROCESSED and stops (found by tests/race.test.ts). Status is set in the same transaction as the effects.
+    const out = await db.tx(async (q) => {
+      const cur = (await q.query<any>('SELECT status FROM stripe_webhook_events WHERE event_id=$1 FOR UPDATE', [ev.id])).rows[0];
+      if (cur?.status === 'PROCESSED') return 'duplicate' as const;
+      await dispatch(q, ev, pre);
+      await q.query(`UPDATE stripe_webhook_events SET status='PROCESSED', processed_at=now(), last_error=NULL WHERE event_id=$1`, [ev.id]);
+      return 'processed' as const;
+    });
+    return { status: out };
   } catch (e: any) {
     await db.query(`UPDATE stripe_webhook_events SET status='FAILED', attempts=attempts+1, last_error=$2 WHERE event_id=$1`, [ev.id, String(e?.message).slice(0, 400)]);
     throw e;
@@ -129,8 +136,8 @@ async function dispatch(q: Queryable, ev: StripeEvent, pre: any) {
         const isFinal = o.id === a.final_invoice_id || (a.final_payment === 'CLOSING' && !a.final_invoice_id && o.billing_reason === 'subscription_cancel');
         if (isFinal) {
           if (ev.type === 'invoice.paid' && o.status === 'paid' && (o.amount_paid ?? 0) > 0) {
-            await q.query(`UPDATE agreements SET final_payment='PAID', final_invoice_id=$2, final_amount_cents=$3, status='COMPLETED' WHERE id=$1 AND final_payment<>'PAID'`, [a.id, o.id, o.amount_paid]);
-            await audit(q, 'stripe', 'FINAL_INVOICE_PAID', 'stripe_invoice', o.id, a.id, { amount_paid: o.amount_paid });
+            const won = await q.query(`UPDATE agreements SET final_payment='PAID', final_invoice_id=$2, final_amount_cents=$3, status='COMPLETED' WHERE id=$1 AND final_payment<>'PAID' RETURNING id`, [a.id, o.id, o.amount_paid]);
+            if (won.rows[0]) await audit(q, 'stripe', 'FINAL_INVOICE_PAID', 'stripe_invoice', o.id, a.id, { amount_paid: o.amount_paid }); // once, however many events report it
           } else if (ev.type === 'invoice.payment_failed') {
             await q.query(`UPDATE agreements SET final_payment='FAILED', final_invoice_id=$2 WHERE id=$1 AND final_payment<>'PAID'`, [a.id, o.id]);
             await audit(q, 'stripe', 'FINAL_INVOICE_FAILED', 'stripe_invoice', o.id, a.id, {});
