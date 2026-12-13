@@ -6,7 +6,7 @@ Reliability-earned billing for AI-first software agencies. Each production chang
 
 **Live demo:** https://vested-dlow.onrender.com (Render free tier + Neon Postgres; sleeps when idle, the first request can take ~50 s). Stripe is **test mode only**.
 
-> **Status.** The billing engine, tenant isolation, webhooks, outbox, evidence validator, multi-currency billing and UI are implemented and covered by 145 automated tests (run on PGlite and on PostgreSQL 16). The full flow has been run **end to end on the public deployment** in EUR: browser Stripe Checkout with the test card, signed webhooks to the public URL, 27 meter events, Stripe preview in sync with the ledger, Close and charge, and a **€2,700.00 EUR invoice paid** and reconciled via the verified `invoice.paid` webhook. The AI investigator runs against a real model (Gemini). Monitoring, CI and repository data are labelled fixtures. See "Implemented vs mocked" and `docs/RISK_REGISTER.md`.
+> **Status.** The billing engine, tenant isolation, webhooks, outbox, evidence validator, multi-currency billing, named backup reviewers, magic-link sign-in, the GitHub deploy signal, email/Slack notifications and the UI are implemented and covered by 215 automated tests, run in CI on PGlite and on PostgreSQL 16 (including race and XSS tests). The full flow has been run **end to end on the public deployment** in EUR: browser Stripe Checkout with the test card, signed webhooks to the public URL, 27 meter events, Stripe preview in sync with the ledger, Close and charge, and a **€2,700.00 EUR invoice paid** and reconciled via the verified `invoice.paid` webhook. The AI investigator runs against a real model (Gemini). Monitoring data and the demo repository are labelled fixtures. See "Implemented vs mocked" and `docs/RISK_REGISTER.md`.
 
 ## Run locally
 ```bash
@@ -18,6 +18,18 @@ npm run typecheck
 ```
 Set `DATABASE_URL` to use a real PostgreSQL (migrations in `migrations/` run automatically).
 To run the whole test suite on a real PostgreSQL server instead of PGlite: `docker run -d --name vested-pg -e POSTGRES_PASSWORD=testpw -p 55432:5432 postgres:16`, then `TEST_DATABASE_URL=postgres://postgres:testpw@localhost:55432/postgres npm test` (each test gets a throwaway database, dropped afterwards).
+
+Load test (**local only**, never against the deployed URL): start a local production build (`NODE_ENV=production DEMO_MODE=true SESSION_SECRET=<32+ chars> DATABASE_URL=<local Postgres> npm start`), then `npx tsx src/scripts/load-local.ts http://127.0.0.1:3000 50 20`. The script refuses any non-localhost target. Expect 2xx up to the per-IP rate limit (300/min) and fast 429s beyond it; any 5xx is a bug.
+
+## Optional integrations (each switches itself off, with a log line, when its key is missing)
+| Feature | Env vars | Without them |
+|---|---|---|
+| Magic-link sign-in + email notifications (Resend) | `RESEND_API_KEY`, `EMAIL_FROM` | Production: real sign-in off, demo only. Dev: links printed to the console |
+| GitHub deploy signal | `GITHUB_WEBHOOK_SECRET` (repo webhook → `PUBLIC_URL/api/github/webhook`, events *Deployments* + *Deployment statuses*) | Webhook answers 503 |
+| GitHub reconciliation + evidence | `GITHUB_TOKEN` (fine-grained, read-only *Deployments* + *Contents*) | No daily reconciliation, no GitHub file fetch |
+| Slack | Per-org webhook in the dashboard, or `SLACK_WEBHOOK_URL` as default | Slack only for orgs that saved a webhook |
+
+Roles: client admin authorizes payment; agency admin proposes and amends; either admin accepts and can Close and charge; only the seated reviewers vote (a named backup takes the seat if the primary has not decided 3 UTC business days after the fix). *Viewing as* and the demo controls work only inside demo sessions.
 
 ## Stripe sandbox setup (assigned account)
 1. Use **test-mode** keys only (the app refuses to boot with a non-`sk_test_`/`rk_test_` key).
@@ -56,7 +68,7 @@ Each **Start demo** creates an isolated visitor space (its own orgs, people, rep
 7. *Skip to end* → *Send usage to Stripe now* → wait ~90 s (Stripe aggregates meter events asynchronously) → **Billing & Stripe** → *Generate preview*: €2,700.00, in sync.
 8. **Close and charge** (locked until the window is over, nothing is undecided, and Stripe's meter count equals the ledger) → the page updates by itself to **Paid ✓ €2,700.00**, set only by the matching verified `invoice.paid` webhook. The invoice appears in the Stripe Dashboard in the agreement's currency.
 
-Use **Viewing as** (agreement and incident pages) to act as Ada, Priya, Grace or Marcus. The header link inside a demo is **Leave demo**: it ends the demo session (the global personas on the login page cannot see a visitor's agreement).
+Use **Viewing as** (agreement and incident pages) to act as Ada, Priya, Grace or Marcus (Kofi and Lena are the named backup reviewers). The header link inside a demo is **Leave demo**: it ends the demo session (the global personas on the login page cannot see a visitor's agreement).
 
 ## Troubleshooting the live demo
 | Symptom | Cause / fix |
@@ -70,19 +82,18 @@ Use **Viewing as** (agreement and incident pages) to act as Ada, Priya, Grace or
 ## Implemented vs mocked
 | Area | Status |
 |---|---|
-| Pricing engine (exact R2 split, remainder to first days), UTC windows, health states, day state machine, audit log, append-only ledger, DB-enforced cap | ✅ implemented, unit + DB tested |
+| Pricing engine (exact split, remainder to first days), UTC windows, health states, day state machine, audit log, append-only ledger, DB-enforced cap | ✅ implemented, unit + DB tested |
 | Agreement versioning, dual acceptance, immutable terms, activation gate (accept + verified payment + matching deployment) | ✅ tested |
 | Incident pausing scoped per change; human adjudication (dual / named reviewer), reviewer revocation, credits | ✅ tested |
-| UNKNOWN-day (no telemetry) reviewer routing with 7-day escalation to a single reviewer | ✅ tested |
-| AI investigation: prompt, redaction, forced-tool output, evidence validator, injection fencing | ✅ tested with a scripted LLM **and run against real Gemini** (validated report, competing hypotheses, injection flagged) |
-| Stripe: catalog, Checkout, webhooks (signature, idempotency, out-of-order), outbox, meter events (`vested_<agreement>_<day>`), count gate, Close and charge | ✅ implemented; tested against FakeStripe **and the real sandbox** ($2,700 invoice collected; declined card leaves the invoice open; repeated Authorize clicks are idempotent) |
-| Public deployment (Render free + Neon + Gemini) | ✅ live |
-| Real browser Checkout of the test card + live webhooks to the public URL + Close and charge | ✅ verified end to end on the public URL: €2,700.00 EUR invoice paid and reconciled |
-| Production monitoring, CI, deployment events, repository | 🟡 **fixtures** (seeded repo `northstar-billing`, labelled simulated telemetry) |
-| Auth | 🟡 demo personas only (*Viewing as* is a demo interaction, not authentication) |
-| 7-day escalation of coverage votes: one tech lead voted, the other silent for 7 days after the incident is resolved -> the single vote stands (a genuine disagreement is never escalated) | ✅ tested |
-| Separate named backup reviewer | ❌ not built |
-| Load / race test and XSS scan against the deployed build | ❌ not done (XSS escaping and tenant isolation are covered by tests) |
-| Multi-agency Stripe onboarding / Connect / escrow / payouts | ❌ deliberately not built |
-| Multi-currency billing (USD / EUR / GBP) | ✅ implemented: currency fixed in the signed terms, matching Stripe price, fail-closed on any currency mismatch; tested against FakeStripe and live on the public deployment (EUR Checkout → €2,700.00 EUR invoice paid) |
-| Email/Slack notifications, file upload, GitHub App, FX conversion | ❌ not built (in-app notifications only) |
+| Named backup reviewer in the signed terms; hand-off after 3 UTC business days, audited; activation blocked without one | ✅ tested (legacy agreements keep the old behaviour) |
+| 7-day escalation of coverage votes; UNKNOWN-day reviewer routing | ✅ tested |
+| AI investigation: prompt, redaction, forced-tool output, evidence validator, injection fencing | ✅ tested with a scripted LLM **and run against real Gemini** |
+| Stripe: catalog, Checkout, webhooks (signature, idempotency, out-of-order, concurrent duplicates), outbox, meter events, count gate, Close and charge | ✅ tested against FakeStripe **and the real sandbox**; €2,700.00 EUR invoice paid on the public URL |
+| Multi-currency billing (USD / EUR / GBP) | ✅ tested and live |
+| Sign-in: email magic link (single use, 15 min), expiring httpOnly sessions, CSRF tokens, role + tenant checks | ✅ tested; 🟡 live only once `RESEND_API_KEY` is set (otherwise demo only) |
+| GitHub deploy signal: signed webhook, production + accepted commit only, daily reconciliation, GitHub-sourced evidence | ✅ tested with recorded payloads; 🟡 not yet connected to a real repository |
+| Notifications: in-app, email (Resend), Slack, via an outbox, per-org channels, link-only messages | ✅ tested with fake transports; 🟡 email/Slack need their keys |
+| Race tests (Skip day / Send usage / Close, duplicate webhooks, simultaneous votes), XSS tests, local load script | ✅ in the suite / `src/scripts/load-local.ts` (local only) |
+| CI + deploys | ✅ GitHub Actions on every PR and push; Render deploys `main` only when checks pass |
+| Production monitoring (health observations) and the demo repository | 🟡 **fixtures**, labelled simulated |
+| Multi-agency Stripe onboarding / Connect / escrow / payouts / FX conversion | ❌ deliberately not built |
