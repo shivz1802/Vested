@@ -127,3 +127,14 @@ describe('M. multi-currency (USD / EUR / GBP)', () => {
     await expect(amendAgreement(c.db, await P(c, IDS.ada), a.id, { ...DEMO_TERMS(), exclusions: ['x'] })).resolves.toBeTruthy();
   });
 });
+
+describe('checkout re-click', () => {
+  it('clicking Authorize twice (Stripe returns the same idempotent session) does not fail', async () => {
+    const id = await propose(c);
+    const orig = c.stripe.createCheckoutSession.bind(c.stripe); const first = await orig({ customerId: 'x', priceId: FakeStripe.PRICES.USD } as any);
+    c.stripe.createCheckoutSession = async () => first; // same session id returned both times
+    await startCheckout(c.db, c.stripe, await P(c, IDS.priya), id);
+    await expect(startCheckout(c.db, c.stripe, await P(c, IDS.priya), id)).resolves.toMatchObject({ session_id: first.id });
+    expect((await c.db.query<any>('SELECT count(*)::int n FROM checkout_sessions WHERE id=$1', [first.id])).rows[0].n).toBe(1);
+  });
+});

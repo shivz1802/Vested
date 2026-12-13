@@ -26,7 +26,7 @@ export async function startCheckout(db: Db, stripe: StripeGateway, p: Principal,
   const agency = (await db.query<any>('SELECT name FROM organizations WHERE id=$1', [a.agency_org_id])).rows[0];
   const consentText = `By confirming, you authorize ${agency.name} to charge this payment method monthly and off-session for reliability fees earned under agreement ${a.id} (v${version}), up to a maximum of ${fmtMoney(terms.max_fee_cents, currency)} (${currency}) over 30 days. Defect days are not billed.`;
   const s = await stripe.createCheckoutSession({ customerId: cust.id, priceId, agreementId: a.id, version, successUrl: `${config.publicUrl}/#/agreements/${a.id}?checkout=return`, cancelUrl: `${config.publicUrl}/#/agreements/${a.id}?checkout=cancelled`, consentText });
-  await db.query('INSERT INTO checkout_sessions(id,agreement_id,version,kind,url) VALUES ($1,$2,$3,$4,$5)', [s.id, a.id, version, 'subscription', s.url]);
+  await db.query('INSERT INTO checkout_sessions(id,agreement_id,version,kind,url) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (id) DO NOTHING', [s.id, a.id, version, 'subscription', s.url]);
   await db.query(`UPDATE agreements SET payment_status='CHECKOUT_PENDING' WHERE id=$1 AND payment_status IN ('NONE','CHECKOUT_PENDING')`, [a.id]);
   await audit(db, p.userId, 'CHECKOUT_SESSION_CREATED', 'checkout_session', s.id, a.id, {});
   return { url: s.url, session_id: s.id };
@@ -39,7 +39,7 @@ export async function startPaymentRecovery(db: Db, stripe: StripeGateway, p: Pri
   if (!sub) throw new HttpError(409, 'no subscription to recover');
   const { terms } = await effectiveTerms(db, a.id);
   const s = await stripe.createSetupSession({ customerId: sub.customer_id, subscriptionId: sub.id, agreementId: a.id, currency: terms.currency ?? 'USD', successUrl: `${config.publicUrl}/#/agreements/${a.id}?recovery=return`, cancelUrl: `${config.publicUrl}/#/agreements/${a.id}` });
-  await db.query('INSERT INTO checkout_sessions(id,agreement_id,version,kind,url) VALUES ($1,$2,$3,$4,$5)', [s.id, a.id, a.current_version, 'setup', s.url]);
+  await db.query('INSERT INTO checkout_sessions(id,agreement_id,version,kind,url) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (id) DO NOTHING', [s.id, a.id, a.current_version, 'setup', s.url]);
   return { url: s.url };
 }
 
