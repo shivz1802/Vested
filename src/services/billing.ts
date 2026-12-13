@@ -2,7 +2,7 @@ import type { Db, Queryable } from '../db/db.js';
 import { HttpError, Principal, audit, effectiveTerms, getAgreementFor, newId, partyOf } from './common.js';
 import { StripeApiError, type StripeGateway } from '../stripe/gateway.js';
 import { transition } from './accrual.js';
-import { fmtUsd } from '../domain/pricing.js';
+import { fmtMoney, type Currency } from '../domain/pricing.js';
 import { config } from '../config.js';
 
 // ---------- Checkout (hosted) ----------
@@ -12,7 +12,10 @@ export async function startCheckout(db: Db, stripe: StripeGateway, p: Principal,
   if (a.status !== 'ACCEPTED') throw new HttpError(409, 'both parties must accept the agreement before payment authorization');
   if (a.payment_status === 'AUTHORIZED') throw new HttpError(409, 'payment already authorized');
   const { terms, version } = await effectiveTerms(db, a.id);
-  const { priceId } = await stripe.ensureCatalog();
+  const currency: Currency = terms.currency ?? 'USD';
+  const { prices } = await stripe.ensureCatalog();
+  const priceId = prices[currency]; // the subscription (and so every invoice) is in the agreement's currency
+  if (!priceId) throw new HttpError(500, `no Stripe price configured for ${currency}`);
   let cust = (await db.query<any>('SELECT * FROM stripe_customers WHERE agreement_id=$1', [a.id])).rows[0];
   if (!cust) {
     const org = (await db.query<any>('SELECT name FROM organizations WHERE id=$1', [a.client_org_id])).rows[0];
@@ -21,7 +24,7 @@ export async function startCheckout(db: Db, stripe: StripeGateway, p: Principal,
     cust = (await db.query<any>('SELECT * FROM stripe_customers WHERE agreement_id=$1', [a.id])).rows[0];
   }
   const agency = (await db.query<any>('SELECT name FROM organizations WHERE id=$1', [a.agency_org_id])).rows[0];
-  const consentText = `By confirming, you authorize ${agency.name} to charge this payment method monthly and off-session for reliability fees earned under agreement ${a.id} (v${version}), up to a maximum of ${fmtUsd(terms.max_fee_cents)} over 30 days. Defect days are not billed.`;
+  const consentText = `By confirming, you authorize ${agency.name} to charge this payment method monthly and off-session for reliability fees earned under agreement ${a.id} (v${version}), up to a maximum of ${fmtMoney(terms.max_fee_cents, currency)} (${currency}) over 30 days. Defect days are not billed.`;
   const s = await stripe.createCheckoutSession({ customerId: cust.id, priceId, agreementId: a.id, version, successUrl: `${config.publicUrl}/#/agreements/${a.id}?checkout=return`, cancelUrl: `${config.publicUrl}/#/agreements/${a.id}?checkout=cancelled`, consentText });
   await db.query('INSERT INTO checkout_sessions(id,agreement_id,version,kind,url) VALUES ($1,$2,$3,$4,$5)', [s.id, a.id, version, 'subscription', s.url]);
   await db.query(`UPDATE agreements SET payment_status='CHECKOUT_PENDING' WHERE id=$1 AND payment_status IN ('NONE','CHECKOUT_PENDING')`, [a.id]);
@@ -34,7 +37,8 @@ export async function startPaymentRecovery(db: Db, stripe: StripeGateway, p: Pri
   if (partyOf(p, a) !== 'client') throw new HttpError(403, 'only the client admin can update the payment method');
   const sub = (await db.query<any>('SELECT * FROM stripe_subscriptions WHERE agreement_id=$1', [a.id])).rows[0];
   if (!sub) throw new HttpError(409, 'no subscription to recover');
-  const s = await stripe.createSetupSession({ customerId: sub.customer_id, subscriptionId: sub.id, agreementId: a.id, successUrl: `${config.publicUrl}/#/agreements/${a.id}?recovery=return`, cancelUrl: `${config.publicUrl}/#/agreements/${a.id}` });
+  const { terms } = await effectiveTerms(db, a.id);
+  const s = await stripe.createSetupSession({ customerId: sub.customer_id, subscriptionId: sub.id, agreementId: a.id, currency: terms.currency ?? 'USD', successUrl: `${config.publicUrl}/#/agreements/${a.id}?recovery=return`, cancelUrl: `${config.publicUrl}/#/agreements/${a.id}` });
   await db.query('INSERT INTO checkout_sessions(id,agreement_id,version,kind,url) VALUES ($1,$2,$3,$4,$5)', [s.id, a.id, a.current_version, 'setup', s.url]);
   return { url: s.url };
 }
@@ -136,7 +140,8 @@ export async function reconcile(db: Queryable, stripe: StripeGateway, agreementI
   const cust = (await db.query<any>('SELECT id FROM stripe_customers WHERE agreement_id=$1', [agreementId])).rows[0];
   let stripeTotal: number | null = null;
   if (cust) { try { stripeTotal = await stripe.meterEventTotal(cust.id, 1704067200 /* 2024-01-01: Stripe rejects start_time=0 */, Math.floor(Date.now() / 1000) + 86400); } catch { stripeTotal = null; } }
-  return { ledger_net_cents: led, submitted_to_stripe_cents: sub, unsent_cents: pend.c, unsent_items: pend.n,
+  const currency = (await effectiveTerms(db, agreementId))?.terms.currency ?? 'USD';
+  return { currency, ledger_net_cents: led, submitted_to_stripe_cents: sub, unsent_cents: pend.c, unsent_items: pend.n,
     stripe_reported_cents: stripeTotal, ledger_matches_submitted: led === sub + pend.c, stripe_matches_submitted: stripeTotal === null ? null : stripeTotal === sub,
     note: 'Stripe aggregates meter events asynchronously; a transient mismatch with stripe_reported_cents is expected until processing completes.' };
 }
@@ -148,6 +153,9 @@ export async function invoicePreview(db: Db, stripe: StripeGateway, p: Principal
   if (a.final_payment && a.final_payment !== 'NONE') throw new HttpError(409, 'This agreement is closed: the final invoice has been issued, so there is no upcoming invoice to preview. See the invoice list below.');
   const pv = await stripe.previewInvoice({ customerId: sub.customer_id, subscriptionId: sub.id });
   const rec = await reconcile(db, stripe, a.id);
-  return { label: 'UPCOMING INVOICE PREVIEW — not a charge and not a payment', stripe_preview_total_cents: pv.total, lines: pv.lines, ledger_submitted_cents: rec.submitted_to_stripe_cents, in_sync: pv.total === rec.submitted_to_stripe_cents,
-    caveat: pv.total === rec.submitted_to_stripe_cents ? null : 'Preview differs from the Vested ledger. Stripe processes meter events asynchronously, so the preview may be stale. The ledger remains the source of truth.' };
+  const currency = (await effectiveTerms(db, a.id)).terms.currency ?? 'USD';
+  const sameCurrency = pv.currency === currency; // amounts in different currencies are never comparable
+  const inSync = sameCurrency && pv.total === rec.submitted_to_stripe_cents;
+  return { label: 'UPCOMING INVOICE PREVIEW — not a charge and not a payment', currency, stripe_currency: pv.currency, stripe_preview_total_cents: pv.total, lines: pv.lines, ledger_submitted_cents: rec.submitted_to_stripe_cents, in_sync: inSync,
+    caveat: inSync ? null : !sameCurrency ? `Stripe is invoicing in ${pv.currency} but the agreement is in ${currency}. This must be fixed before closing.` : 'Preview differs from the Vested ledger. Stripe processes meter events asynchronously, so the preview may be stale. The ledger remains the source of truth.' };
 }

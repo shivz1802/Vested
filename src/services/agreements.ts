@@ -56,10 +56,13 @@ export async function amendAgreement(db: Db, p: Principal, agreementId: string, 
     const a = await getAgreementFor(q, p, agreementId, { forUpdate: true });
     if (partyOf(p, a) !== 'agency') throw new HttpError(403, 'only the agency admin can propose an amendment');
     if (['COMPLETED', 'CANCELLED'].includes(a.status)) throw new HttpError(409, 'agreement is closed');
-    const cur = await effectiveTerms(q, a.id);
+    const eff = await effectiveTerms(q, a.id);
+    const cur = { ...eff, terms: { ...eff.terms, currency: eff.terms.currency ?? 'USD' } }; // terms stored before multi-currency are USD
     const next = buildTerms(parsed.data);
+    // A Stripe customer/subscription is created in one currency as soon as payment authorization starts; it can never change after that.
+    if (a.payment_status !== 'NONE' && cur.terms.currency !== next.currency) throw new HttpError(409, 'the billing currency cannot change once payment authorization has started');
     if (a.status === 'ACTIVE') {
-      const frozen: (keyof Terms)[] = ['max_fee_cents', 'accepted_commit_sha', 'production_deployment_ref', 'pr_ref', 'repository_id', 'client_org_id'];
+      const frozen: (keyof Terms)[] = ['max_fee_cents', 'currency', 'accepted_commit_sha', 'production_deployment_ref', 'pr_ref', 'repository_id', 'client_org_id'];
       for (const k of frozen) if (JSON.stringify(cur.terms[k]) !== JSON.stringify(next[k])) throw new HttpError(409, `amendment of an active agreement may not change ${String(k)}`);
     }
     await validateReviewers(q, a.agency_org_id, a.client_org_id, parsed.data);

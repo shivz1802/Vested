@@ -4,7 +4,7 @@ Reliability-earned billing for AI-first software agencies. Each production chang
 
 **Live demo:** https://vested-dlow.onrender.com (Render free tier + Neon Postgres; sleeps when idle, the first request can take ~50 s). Stripe is **test mode only**.
 
-> **Status.** The billing engine, tenant isolation, webhooks, outbox, evidence validator and UI are implemented and covered by 116 automated tests. The AI investigator has been run against a real model (Gemini) and the Stripe flow against the real sandbox (meter, price, a collected $2,700 invoice, a declined-card path). The app is deployed publicly. Still **not** verified: a real browser Checkout entry of the test card followed by live `invoice.paid` delivery to the public URL. See "Implemented vs mocked" and `docs/RISK_REGISTER.md`.
+> **Status.** The billing engine, tenant isolation, webhooks, outbox, evidence validator and UI are implemented and covered by 137 automated tests. The AI investigator has been run against a real model (Gemini) and the Stripe flow against the real sandbox (meter, price, a collected $2,700 invoice, a declined-card path). The app is deployed publicly. Still **not** verified: a real browser Checkout entry of the test card followed by live `invoice.paid` delivery to the public URL. See "Implemented vs mocked" and `docs/RISK_REGISTER.md`.
 
 ## Run locally
 ```bash
@@ -19,7 +19,7 @@ To run the whole test suite on a real PostgreSQL server instead of PGlite: `dock
 
 ## Stripe sandbox setup (assigned account)
 1. Use **test-mode** keys only (the app refuses to boot with a non-`sk_test_`/`rk_test_` key).
-2. `STRIPE_SECRET_KEY=sk_test_…` in `.env`, then `npm run stripe:setup` — creates (idempotently) meter `vested_earned_cents` (SUM), a product and a $0.01/unit metered monthly price.
+2. `STRIPE_SECRET_KEY=sk_test_…` in `.env`, then `npm run stripe:setup` — creates (idempotently) meter `vested_earned_cents` (SUM), a product and one metered monthly price per currency (USD, EUR, GBP at 1 minor unit per meter unit).
 3. Create a webhook endpoint `https://<public-url>/api/stripe/webhook` (or `stripe listen --forward-to localhost:3000/api/stripe/webhook`) subscribed to: `checkout.session.completed`, `checkout.session.expired`, `invoice.finalized`, `invoice.paid`, `invoice.payment_failed`, `customer.subscription.created|updated|deleted`. Put its signing secret in `STRIPE_WEBHOOK_SECRET`.
 4. `npm run stripe:integration` runs a live check (catalog, customer + test clock, meter event, duplicate identifier, summaries). **Run it and read the output before claiming metering works.**
 5. Test cards: `4242 4242 4242 4242` (success), `4000 0000 0000 0341` (attaches, then fails charges → exercises payment-failure flow), `4000 0025 0000 3155` (3DS).
@@ -66,4 +66,5 @@ Each **Start demo** creates an isolated visitor space (its own orgs, people, rep
 | Separate named backup reviewer; auto-escalation of coverage votes after a deadline | ❌ not built (UNKNOWN days do escalate) |
 | Load / race test and XSS scan against the deployed build | ❌ not done (XSS escaping and tenant isolation are covered by tests) |
 | Multi-agency Stripe onboarding / Connect / escrow / payouts | ❌ deliberately not built |
-| Email/Slack notifications, file upload, GitHub App, multi-currency | ❌ not built (in-app notifications only) |
+| Multi-currency billing (USD / EUR / GBP) | ✅ implemented: currency fixed in the signed terms, matching Stripe price, fail-closed on any currency mismatch; tested against FakeStripe and live on the sandbox (EUR subscription + meter event → EUR invoice preview) |
+| Email/Slack notifications, file upload, GitHub App, FX conversion | ❌ not built (in-app notifications only) |

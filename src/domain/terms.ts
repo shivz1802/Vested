@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import crypto from 'node:crypto';
-import { allocateDaily } from './pricing.js';
+import { allocateDaily, CURRENCIES, type Currency } from './pricing.js';
 
 export const HealthCriteria = z.object({
   services: z.array(z.string().min(1)).min(1),
@@ -24,7 +24,8 @@ export const TermsInput = z.object({
   title: z.string().min(3).max(200),
   accepted_commit_sha: z.string().regex(/^[0-9a-f]{40}$/),
   production_deployment_ref: z.string().min(1).max(100),
-  max_fee_cents: z.number().int().min(100).max(2_000_000_000),
+  max_fee_cents: z.number().int().min(100).max(2_000_000_000), // integer MINOR units of `currency` (cents / euro cents / pence)
+  currency: z.enum(CURRENCIES).default('USD'),
   health_criteria: HealthCriteria,
   qualifying_severities: z.array(z.enum(['SEV1', 'SEV2', 'SEV3', 'SEV4'])).min(1),
   covered_defect_definition: z.string().min(10).max(2000),
@@ -36,7 +37,7 @@ export type TermsInput = z.infer<typeof TermsInput>;
 export interface Terms extends Omit<TermsInput, 'client_org_id' | 'repository_id'> {
   client_org_id: string;
   repository_id: string;
-  currency: 'USD';
+  currency: Currency;
   reliability_days: 30;
   daily_allocation_cents: number[];
   billing_cycle: 'MONTHLY';
@@ -44,9 +45,9 @@ export interface Terms extends Omit<TermsInput, 'client_org_id' | 'repository_id
   max_fee_cents: number;
 }
 
-/** The server — never the client — derives allocation, currency, period and rules. */
+/** The server — never the client — derives allocation, period and rules. The currency is chosen by the parties and frozen with the terms (USD if omitted). */
 export function buildTerms(input: TermsInput): Terms {
-  return { ...input, currency: 'USD', reliability_days: 30, billing_cycle: 'MONTHLY', affected_day_rule: 'ANY_OVERLAP', daily_allocation_cents: allocateDaily(input.max_fee_cents) };
+  return { ...input, currency: input.currency ?? 'USD', reliability_days: 30, billing_cycle: 'MONTHLY', affected_day_rule: 'ANY_OVERLAP', daily_allocation_cents: allocateDaily(input.max_fee_cents) };
 }
 
 export function canonicalJson(v: unknown): string {

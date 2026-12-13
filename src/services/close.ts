@@ -19,7 +19,11 @@ export async function closeStatus(db: Db, stripe: StripeGateway, p: Principal, a
   if (undecided > 0) reasons.push(`${undecided} day(s) not final yet (window, 24h report period, open incident or undecided review)`);
   if (rec.unsent_items > 0) reasons.push(`${rec.unsent_items} usage report(s) not yet sent to Stripe`);
   if (rec.stripe_reported_cents === null || rec.stripe_reported_cents !== rec.ledger_net_cents) reasons.push(`Waiting for Stripe to count… (Stripe ${rec.stripe_reported_cents ?? '?'} vs ledger ${rec.ledger_net_cents})`);
-  return { can_close: reasons.length === 0, reasons, ledger_cents: rec.ledger_net_cents, stripe_cents: rec.stripe_reported_cents, final_payment: a.final_payment, final_invoice_id: a.final_invoice_id };
+  if (sub && a.final_payment === 'NONE') { // never charge in a currency other than the agreed one
+    const s = await stripe.retrieveSubscription(sub.id).catch(() => null);
+    if (s && s.currency !== rec.currency) reasons.push(`Stripe subscription bills in ${s.currency || 'an unknown currency'} but the agreement is in ${rec.currency}`);
+  }
+  return { can_close: reasons.length === 0, reasons, currency: rec.currency, ledger_cents: rec.ledger_net_cents, stripe_cents: rec.stripe_reported_cents, final_payment: a.final_payment, final_invoice_id: a.final_invoice_id };
 }
 
 export async function closeAndCharge(db: Db, stripe: StripeGateway, p: Principal, agreementId: string) {

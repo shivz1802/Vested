@@ -18,6 +18,7 @@ import { demoAdvance, demoDeploy, demoFixDeployed } from '../services/demo.js';
 import { seedBase, seedVisit, PERSONAS, DEMO_TERMS } from '../seed.js';
 import { designatedIds } from '../domain/adjudication.js';
 import { redactDeep } from '../ai/redact.js';
+import { CURRENCIES } from '../domain/pricing.js';
 
 export interface Deps { db: Db; stripe: StripeGateway; llm: Llm | null; }
 declare module 'express-serve-static-core' { interface Request { principal?: Principal } }
@@ -76,7 +77,7 @@ export function createApp(deps: Deps) {
   const need = (req: Request) => { if (!req.principal) throw new HttpError(401, 'sign in required'); return req.principal; };
   const demoOnly = (_req: Request, _res: Response, next: NextFunction) => (config.demoMode ? next() : next(new HttpError(404, 'not found')));
 
-  app.get('/api/config', (_req, res) => res.json({ demo_mode: config.demoMode, stripe_configured: !!config.stripeSecretKey, ai_configured: !!deps.llm, ai_model: deps.llm?.model ?? null, personas: config.demoMode ? PERSONAS : [] }));
+  app.get('/api/config', (_req, res) => res.json({ demo_mode: config.demoMode, stripe_configured: !!config.stripeSecretKey, ai_configured: !!deps.llm, ai_model: deps.llm?.model ?? null, currencies: CURRENCIES, personas: config.demoMode ? PERSONAS : [] }));
   app.get('/api/health', (_req, res) => res.json({ ok: true }));
 
   app.post('/api/auth/demo-login', demoOnly, limit('login', 30, 60_000), wrap(async (req, res) => {
@@ -109,7 +110,7 @@ export function createApp(deps: Deps) {
     for (const a of rows) {
       const t = await agreementTotals(db, a.id);
       const open = (await db.query<any>(`SELECT count(*)::int n FROM incident_agreements ia JOIN incidents i ON i.id=ia.incident_id WHERE ia.agreement_id=$1 AND ia.review_status IN ('PENDING_REVIEW','UNRESOLVED')`, [a.id])).rows[0].n;
-      out.push({ id: a.id, title: a.title, pr_ref: a.pr_ref, status: a.status, payment_status: a.payment_status, agency_name: a.agency_name, client_name: a.client_name, max_fee_cents: a.terms.max_fee_cents, activated_at: a.activated_at, final_payment: a.final_payment, final_invoice_id: a.final_invoice_id, final_amount_cents: a.final_amount_cents, sim_now: a.sim_now, ...t, open_incidents: open });
+      out.push({ id: a.id, title: a.title, pr_ref: a.pr_ref, status: a.status, payment_status: a.payment_status, agency_name: a.agency_name, client_name: a.client_name, max_fee_cents: a.terms.max_fee_cents, currency: a.terms.currency ?? 'USD', activated_at: a.activated_at, final_payment: a.final_payment, final_invoice_id: a.final_invoice_id, final_amount_cents: a.final_amount_cents, sim_now: a.sim_now, ...t, open_incidents: open });
     }
     return out;
   }));
@@ -166,7 +167,7 @@ export function createApp(deps: Deps) {
       const a = ags.find((x: any) => x.id === l.agreement_id);
       const names = (await db.query<any>('SELECT id,name FROM users WHERE id = ANY($1::text[])', [designatedIds(l.terms.reviewers)])).rows;
       const days = (await db.query<any>(`SELECT day_index,state,amount_cents FROM contract_days WHERE agreement_id=$1 AND window_start < COALESCE($3::timestamptz, 'infinity') AND window_end > $2 ORDER BY day_index`, [l.agreement_id, inc.started_at, inc.resolved_at])).rows;
-      mine.push({ agreement_id: l.agreement_id, review_status: l.review_status, reviewer_mode: l.terms.reviewers.mode, required_approvals: l.terms.reviewers.mode === 'DUAL_TECH_LEADS' ? 2 : 1, designated: names, i_can_review: designatedIds(l.terms.reviewers).includes(p.userId), affected_days: days, covered_defect_definition: l.terms.covered_defect_definition, exclusions: l.terms.exclusions, change_pr: a?.change_id });
+      mine.push({ agreement_id: l.agreement_id, review_status: l.review_status, reviewer_mode: l.terms.reviewers.mode, required_approvals: l.terms.reviewers.mode === 'DUAL_TECH_LEADS' ? 2 : 1, designated: names, i_can_review: designatedIds(l.terms.reviewers).includes(p.userId), affected_days: days, covered_defect_definition: l.terms.covered_defect_definition, exclusions: l.terms.exclusions, currency: l.terms.currency ?? 'USD', change_pr: a?.change_id });
     }
     return redactDeep({ incident: inc, agreements: mine, evidence: evidence.filter((e: any) => e.kind !== 'commit'), commits: evidence.filter((e: any) => e.kind === 'commit').map((e: any) => e.payload), investigations: investigations.map((i: any) => ({ ...i, report: i.status === 'VALIDATED' ? i.report : null })), decisions, can_investigate: p.memberships.some((m) => m.org_id === inc.org_id) });
   }));
@@ -202,11 +203,12 @@ export function createApp(deps: Deps) {
   app.post('/api/demo/:id/fix-deployed', demoOnly, wrap(async (req) => { const { a } = await inAgreement(req); const r = await demoFixDeployed(db, a.id); for (let i = 0; i < 4; i++) await processOutbox(db, stripe).catch(() => {}); return r; }));
   app.post('/api/demo/:id/process-outbox', demoOnly, wrap(async (req) => { const { a } = await inAgreement(req); return processOutbox(db, stripe); }));
   // V2 "Start demo": every visitor gets their own tenants, users, agreement (and, at checkout, their own Stripe customer).
-  app.post('/api/demo/start', demoOnly, limit('start', 20, 60_000), wrap(async (_req, res) => {
+  app.post('/api/demo/start', demoOnly, limit('start', 20, 60_000), wrap(async (req, res) => {
+    const { currency } = z.object({ currency: z.enum(CURRENCIES).default('USD') }).parse(req.body ?? {});
     const sfx = crypto.randomBytes(4).toString('hex');
     const ids = await seedVisit(db, sfx);
     const ada = (await loadPrincipal(db, ids.ada))!, priya = (await loadPrincipal(db, ids.priya))!;
-    const { id } = await createAgreement(db, ada, { ...DEMO_TERMS(), health_criteria: { ...DEMO_TERMS().health_criteria, grace_hours: 24 }, client_org_id: ids.client, repository_id: ids.repo, reviewers: { mode: 'DUAL_TECH_LEADS', tech_lead_user_ids: [ids.grace, ids.marcus] } });
+    const { id } = await createAgreement(db, ada, { ...DEMO_TERMS(), currency, health_criteria: { ...DEMO_TERMS().health_criteria, grace_hours: 24 }, client_org_id: ids.client, repository_id: ids.repo, reviewers: { mode: 'DUAL_TECH_LEADS', tech_lead_user_ids: [ids.grace, ids.marcus] } });
     await acceptAgreement(db, ada, id, 1); await acceptAgreement(db, priya, id, 1);
     res.setHeader('Set-Cookie', `vs=${encodeURIComponent(makeCookie(ids.priya))}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400${config.publicUrl.startsWith('https') ? '; Secure' : ''}`);
     return { agreement_id: id };

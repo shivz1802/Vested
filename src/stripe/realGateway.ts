@@ -1,6 +1,7 @@
 import Stripe from 'stripe';
 import { config } from '../config.js';
 import { StripeApiError, type StripeEvent, type StripeGateway } from './gateway.js';
+import { CURRENCIES, type Currency } from '../domain/pricing.js';
 import type { Queryable } from '../db/db.js';
 
 const wrap = async <T>(fn: () => Promise<T>): Promise<T> => {
@@ -18,22 +19,59 @@ export class RealStripe implements StripeGateway {
   private async setting(k: string) { return (await this.db.query<any>('SELECT value FROM app_settings WHERE key=$1', [k])).rows[0]?.value as string | undefined; }
   private async save(k: string, v: string) { await this.db.query('INSERT INTO app_settings(key,value) VALUES ($1,$2) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value', [k, v]); }
 
-  /** Idempotently provisions meter (sum of vested_earned_cents) + product + $0.01/unit metered price. */
+  private verifiedPrices = new Map<string, string>(); // priceId -> currency, checked once per process
+
+  /**
+   * Idempotently provisions one meter (sum of minor units) + one metered price per currency (1 minor unit each, same meter).
+   * USD keeps its original pin (STRIPE_PRICE_ID / setting stripe_price_id). EUR/GBP: STRIPE_PRICE_ID_EUR|GBP, else the DB setting,
+   * else the Stripe lookup_key vested_earned_<cur>, else created. Every price is verified against Stripe: right currency, right meter.
+   */
   async ensureCatalog() {
+    const meterId = await this.ensureMeter();
+    const prices = {} as Record<Currency, string>;
+    for (const cur of CURRENCIES) prices[cur] = await this.ensurePrice(cur, meterId);
+    return { meterId, priceId: prices.USD, prices };
+  }
+
+  private async ensurePrice(cur: Currency, meterId: string): Promise<string> {
+    const lc = cur.toLowerCase(), envKey = cur === 'USD' ? 'STRIPE_PRICE_ID' : `STRIPE_PRICE_ID_${cur}`, settingKey = cur === 'USD' ? 'stripe_price_id' : `stripe_price_id_${lc}`;
+    let priceId = process.env[envKey] || (await this.setting(settingKey));
+    if (!priceId) {
+      const lookup = `vested_earned_${lc}`;
+      priceId = (await wrap(() => this.s.prices.list({ lookup_keys: [lookup], active: true, limit: 1 }))).data[0]?.id;
+      if (!priceId) {
+        const product = await this.productId();
+        priceId = (await wrap(() => this.s.prices.create({ product, currency: lc, unit_amount: 1, billing_scheme: 'per_unit', lookup_key: lookup, nickname: `Vested earned fee (${cur}, 1 minor unit)`, recurring: { interval: 'month', usage_type: 'metered', meter: meterId } }, { idempotencyKey: `vested-price-${lc}-${meterId}` }))).id;
+      }
+      await this.save(settingKey, priceId);
+    }
+    if (this.verifiedPrices.get(priceId) !== cur) {
+      const p: any = await wrap(() => this.s.prices.retrieve(priceId!));
+      if (p.currency !== lc) throw new StripeApiError(`Stripe price ${priceId} is in ${String(p.currency).toUpperCase()}, expected ${cur} (check ${envKey})`);
+      if (p.recurring?.meter && p.recurring.meter !== meterId) throw new StripeApiError(`Stripe price ${priceId} is attached to meter ${p.recurring.meter}, expected ${meterId}`);
+      if (p.unit_amount !== 1) throw new StripeApiError(`Stripe price ${priceId} must cost 1 minor unit per meter unit, found ${p.unit_amount}`);
+      this.verifiedPrices.set(priceId, cur);
+    }
+    return priceId;
+  }
+
+  /** The product all Vested prices hang off: reuse the USD price's product when one exists. */
+  private async productId(): Promise<string> {
+    const usd = process.env.STRIPE_PRICE_ID || (await this.setting('stripe_price_id'))
+      || (await wrap(() => this.s.prices.list({ lookup_keys: ['vested_earned_usd'], active: true, limit: 1 }))).data[0]?.id;
+    if (usd) { const p: any = await wrap(() => this.s.prices.retrieve(usd)); return typeof p.product === 'string' ? p.product : p.product.id; }
+    return (await wrap(() => this.s.products.create({ name: 'Vested reliability-earned fee', description: 'Earned fees for production changes, metered in minor currency units (1 unit = 1 cent / penny)' }, { idempotencyKey: 'vested-product-v2' }))).id;
+  }
+
+  private async ensureMeter(): Promise<string> {
     let meterId = process.env.STRIPE_METER_ID || (await this.setting('stripe_meter_id'));
-    let priceId = process.env.STRIPE_PRICE_ID || (await this.setting('stripe_price_id'));
     if (!meterId) {
       const existing = await wrap(() => this.s.billing.meters.list({ status: 'active', limit: 100 }));
       meterId = existing.data.find((m) => m.event_name === config.meterEventName)?.id;
       if (!meterId) meterId = (await wrap(() => this.s.billing.meters.create({ display_name: 'Vested earned reliability fees (cents)', event_name: config.meterEventName, default_aggregation: { formula: 'sum' }, customer_mapping: { event_payload_key: 'stripe_customer_id', type: 'by_id' }, value_settings: { event_payload_key: 'value' } }, { idempotencyKey: 'vested-meter-v1' }))).id;
       await this.save('stripe_meter_id', meterId);
     }
-    if (!priceId) {
-      const product = await wrap(() => this.s.products.create({ name: 'Vested reliability-earned fee', description: 'Earned fees for production changes, metered in cents at $0.01 per unit' }, { idempotencyKey: 'vested-product-v1' }));
-      priceId = (await wrap(() => this.s.prices.create({ product: product.id, currency: 'usd', unit_amount: 1, billing_scheme: 'per_unit', recurring: { interval: 'month', usage_type: 'metered', meter: meterId! } }, { idempotencyKey: 'vested-price-v1' }))).id;
-      await this.save('stripe_price_id', priceId);
-    }
-    return { meterId: meterId!, priceId: priceId! };
+    return meterId;
   }
 
   async createCustomer(a: { name: string; email: string; agreementId: string; testClock?: boolean }) {
@@ -57,14 +95,14 @@ export class RealStripe implements StripeGateway {
   }
 
   async createSetupSession(a: Parameters<StripeGateway['createSetupSession']>[0]) {
-    const s = await wrap(() => this.s.checkout.sessions.create({ mode: 'setup', customer: a.customerId, currency: 'usd', success_url: a.successUrl, cancel_url: a.cancelUrl, metadata: { vested_agreement_id: a.agreementId, vested_subscription_id: a.subscriptionId, vested_purpose: 'payment_method_recovery' } }));
+    const s = await wrap(() => this.s.checkout.sessions.create({ mode: 'setup', customer: a.customerId, currency: a.currency.toLowerCase(), success_url: a.successUrl, cancel_url: a.cancelUrl, metadata: { vested_agreement_id: a.agreementId, vested_subscription_id: a.subscriptionId, vested_purpose: 'payment_method_recovery' } }));
     return { id: s.id, url: s.url! };
   }
 
   async retrieveSubscription(id: string) {
     const x: any = await wrap(() => this.s.subscriptions.retrieve(id, { expand: ['default_payment_method'] }));
     const item = x.items?.data?.[0];
-    return { id: x.id, status: x.status, customer: typeof x.customer === 'string' ? x.customer : x.customer.id, default_payment_method: typeof x.default_payment_method === 'string' ? x.default_payment_method : x.default_payment_method?.id ?? null, current_period_start: item?.current_period_start ?? x.current_period_start, current_period_end: item?.current_period_end ?? x.current_period_end };
+    return { id: x.id, status: x.status, customer: typeof x.customer === 'string' ? x.customer : x.customer.id, currency: String(x.currency ?? item?.price?.currency ?? '').toUpperCase(), default_payment_method: typeof x.default_payment_method === 'string' ? x.default_payment_method : x.default_payment_method?.id ?? null, current_period_start: item?.current_period_start ?? x.current_period_start, current_period_end: item?.current_period_end ?? x.current_period_end };
   }
 
   async sendMeterEvent(a: { identifier: string; customerId: string; valueCents: number; timestamp: number }) {
@@ -82,7 +120,7 @@ export class RealStripe implements StripeGateway {
   }
   async previewInvoice(a: { customerId: string; subscriptionId: string }) {
     const p: any = await wrap(() => this.s.invoices.createPreview({ customer: a.customerId, subscription: a.subscriptionId }));
-    return { total: p.total, period_end: p.period_end, lines: (p.lines?.data ?? []).map((l: any) => ({ description: l.description ?? 'usage', amount: l.amount })) };
+    return { total: p.total, currency: String(p.currency ?? '').toUpperCase(), period_end: p.period_end, lines: (p.lines?.data ?? []).map((l: any) => ({ description: l.description ?? 'usage', amount: l.amount })) };
   }
   async createCreditNote(a: { invoiceId: string; amountCents: number; reason: string; idempotencyKey: string }) {
     const n = await wrap(() => this.s.creditNotes.create({ invoice: a.invoiceId, amount: a.amountCents, reason: 'order_change', memo: a.reason }, { idempotencyKey: a.idempotencyKey }));

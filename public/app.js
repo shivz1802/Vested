@@ -12,7 +12,11 @@ const h = (tag, attrs, ...kids) => {
   return el;
 };
 const svg = (d) => { const NS = 'http://www.w3.org/2000/svg'; const s = document.createElementNS(NS, 'svg'); s.setAttribute('viewBox', '0 0 32 32'); const p = document.createElementNS(NS, 'path'); p.setAttribute('d', d); p.setAttribute('stroke', 'currentColor'); p.setAttribute('stroke-width', '3.5'); p.setAttribute('fill', 'none'); p.setAttribute('stroke-linecap', 'round'); p.setAttribute('stroke-linejoin', 'round'); s.append(p); return s; };
-const usd = (c) => '$' + (c / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+// Minor units → display string in the agreement's own currency. Amounts in different currencies are never added together.
+const SYM = { USD: '$', EUR: '€', GBP: '£' };
+const money = (c, cur = 'USD') => (c < 0 ? '-' : '') + (SYM[cur] ?? cur + ' ') + (Math.abs(c) / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const usd = (c) => money(c, 'USD');
+const curOf = (d) => (c) => money(c, d.terms.currency || 'USD');
 const dt = (s) => (s ? new Date(s).toISOString().replace('T', ' ').slice(0, 16) + ' UTC' : '—');
 const short = (s) => (s || '').slice(0, 8);
 const api = async (method, url, body) => {
@@ -44,13 +48,15 @@ const mount = (...c) => { $app.replaceChildren(shell(...c)); window.scrollTo(0, 
 // ---------- landing ----------
 function landing() {
   const ribbon = Array.from({ length: 30 }, (_, i) => h('div', { class: i >= 9 && i < 12 ? 'st-EXCLUDED_CONFIRMED_DEFECT' : 'st-BILLABLE' }));
+  const demoCur = h('select', { style: 'width:auto' }, (CFG.currencies || ['USD']).map((c) => h('option', { value: c }, c)));
   mount(
     h('section', { class: 'hero' },
       h('div', null,
         h('div', { class: 'chip' }, 'Reliability-earned billing for AI-first agencies'),
         h('h1', null, 'Code ', h('em', null, 'earns'), ' its fee.'),
         h('p', null, 'AI agencies ship changes in hours, but clients are asked to pay before the code has any production record. Vested turns every production change into a 30-day reliability agreement: the fee accrues one healthy day at a time, and days lost to a confirmed defect are never billed.'),
-        h('div', { class: 'row', style: 'margin-top:22px' }, h('button', { class: 'btn', onclick: async () => { try { const r = await api('POST', '/api/demo/start'); ME = await api('GET', '/api/me'); location.hash = `#/agreements/${r.agreement_id}`; } catch (e) { toast(e.message, true); } } }, 'Start demo'), h('a', { class: 'btn ghost', href: '#how' }, 'How it works'))),
+        h('div', { class: 'row', style: 'margin-top:22px' }, h('button', { class: 'btn', onclick: async () => { try { const r = await api('POST', '/api/demo/start', { currency: demoCur.value }); ME = await api('GET', '/api/me'); location.hash = `#/agreements/${r.agreement_id}`; } catch (e) { toast(e.message, true); } } }, 'Start demo'),
+          h('label', { class: 'small', style: 'display:inline-flex;gap:6px;align-items:center' }, 'Billing currency', demoCur), h('a', { class: 'btn ghost', href: '#how' }, 'How it works'))),
       h('div', { class: 'card' }, h('div', { class: 'small mut', style: 'margin-bottom:10px' }, 'PR-214 · New subscription-pricing engine · $3,000 maximum'), h('div', { class: 'ribbon' }, ribbon),
         h('div', { class: 'row', style: 'justify-content:space-between;margin-top:14px' },
           h('div', null, h('div', { class: 'small mut' }, 'Earned'), h('div', { class: 'mono serif', style: 'font-size:30px;color:var(--earn)' }, '$2,700')),
@@ -81,16 +87,19 @@ function login() {
 async function dashboard() {
   const list_ = await api('GET', '/api/agreements');
   const sum = (k) => list_.reduce((t, a) => t + a[k], 0);
+  // Money totals are grouped per currency (e.g. "$3,000.00 · €2,500.00"), never summed across currencies.
+  const curs = [...new Set(list_.map((a) => a.currency || 'USD'))];
+  const msum = (k) => (curs.length ? curs.map((c) => money(list_.filter((a) => (a.currency || 'USD') === c).reduce((t, a) => t + a[k], 0), c)).join(' · ') : usd(0));
   const isAgencyAdmin = ME.memberships.some((m) => m.kind === 'agency' && m.role === 'admin');
   mount(h('h1', null, 'Reliability agreements'),
     h('div', { class: 'grid g6', style: 'margin-bottom:20px' },
-      tile('Active agreements', list_.filter((a) => a.status === 'ACTIVE').length), tile('Maximum fees', usd(list_.reduce((t, a) => t + a.max_fee_cents, 0))), tile('Earned', usd(sum('earned_cents')), 'earn'),
-      tile('Paused', usd(sum('paused_cents')), 'pause'), tile('Excluded', usd(sum('excluded_cents')), 'excl'), tile('Open incidents', sum('open_incidents'))),
+      tile('Active agreements', list_.filter((a) => a.status === 'ACTIVE').length), tile('Maximum fees', msum('max_fee_cents')), tile('Earned', msum('earned_cents'), 'earn'),
+      tile('Paused', msum('paused_cents'), 'pause'), tile('Excluded', msum('excluded_cents'), 'excl'), tile('Open incidents', sum('open_incidents'))),
     list_.length ? h('div', { class: 'card' }, h('table', null, h('thead', null, h('tr', null, ['Change', 'Parties', 'Status', 'Max fee', 'Earned', 'Healthy days', 'Incidents'].map((x, i) => h('th', { class: i > 2 ? 'num' : '' }, x)))),
       h('tbody', null, list_.map((a) => h('tr', null,
         h('td', null, h('a', { href: `#/agreements/${a.id}` }, a.title), h('div', { class: 'small mut' }, a.pr_ref)), h('td', null, h('div', null, a.agency_name), h('div', { class: 'small mut' }, 'for ' + a.client_name)),
         h('td', null, chip(a.status), ' ', a.payment_status !== 'AUTHORIZED' && chip(a.payment_status, a.payment_status === 'REQUIRES_ATTENTION' ? 'bad' : 'warn')),
-        h('td', { class: 'num' }, usd(a.max_fee_cents)), h('td', { class: 'num' }, usd(a.earned_cents)), h('td', { class: 'num' }, `${a.healthy_days}/30`), h('td', { class: 'num' }, a.open_incidents ? chip(a.open_incidents + ' open', 'bad') : '0')))))) :
+        h('td', { class: 'num' }, money(a.max_fee_cents, a.currency)), h('td', { class: 'num' }, money(a.earned_cents, a.currency)), h('td', { class: 'num' }, `${a.healthy_days}/30`), h('td', { class: 'num' }, a.open_incidents ? chip(a.open_incidents + ' open', 'bad') : '0')))))) :
       h('div', { class: 'card' }, h('p', null, 'No agreements yet.'), isAgencyAdmin ? h('a', { class: 'btn', href: '#/new' }, 'Create the Northstar agreement') : null));
 }
 
@@ -102,7 +111,8 @@ async function newAgreement() {
   const inp = (id, label, val, type = 'text') => { f[id] = h('input', { type, value: val ?? '' }); return h('div', null, h('label', null, label), f[id]); };
   const parseCents = (s) => { const m = /^\s*(\d{1,7})(?:\.(\d{1,2}))?\s*$/.exec(s); return m ? Number(m[1]) * 100 + Number((m[2] || '0').padEnd(2, '0')) : null; };
   const preview = h('div', { class: 'small mut' });
-  const upd = () => { const c = parseCents(f.fee.value); preview.textContent = c ? `Daily accrual ≈ ${usd(Math.floor(c / 30))} × 30 days. The server computes the exact allocation so the 30 days sum to exactly ${usd(c)}.` : 'Enter a valid dollar amount'; };
+  const cur = h('select', null, (CFG.currencies || ['USD']).map((c) => h('option', { value: c, selected: c === (T?.currency || 'USD') }, c)));
+  const upd = () => { const c = parseCents(f.fee.value), m = (x) => money(x, cur.value); preview.textContent = c ? `Daily accrual ≈ ${m(Math.floor(c / 30))} × 30 days. The server computes the exact allocation so the 30 days sum to exactly ${m(c)}.` : 'Enter a valid amount'; };
   const clientSel = h('select', null, dir.clients.map((c) => h('option', { value: c.id, selected: T && c.id === T.client_org_id }, `${c.name} (${c.country})${c.payment_health !== 'OK' ? ' — payment requires attention' : ''}`)));
   const sevBoxes = ['SEV1', 'SEV2', 'SEV3', 'SEV4'].map((s) => { const c = h('input', { type: 'checkbox', style: 'width:auto' }); c.checked = T ? T.qualifying_severities.includes(s) : s !== 'SEV4'; c.dataset.sev = s; return c; });
   const mode = h('select', null, h('option', { value: 'DUAL_TECH_LEADS' }, 'Dual technical-lead approval (one from each party)'), h('option', { value: 'NAMED_REVIEWER' }, 'Named independent reviewer'));
@@ -117,7 +127,7 @@ async function newAgreement() {
   const excl = h('textarea', null, (T?.exclusions || []).join('\n')); const def = h('textarea', null, T?.covered_defect_definition || '');
   const submit = h('button', { class: 'btn', onclick: act(async () => {
     const cents = parseCents(f.fee.value); if (!cents) throw new Error('invalid fee');
-    const body = { client_org_id: clientSel.value, repository_id: repo.id, pr_ref: f.pr.value, target_branch: f.branch.value, title: f.title.value, accepted_commit_sha: commit.value, production_deployment_ref: f.dep.value, max_fee_cents: cents,
+    const body = { client_org_id: clientSel.value, repository_id: repo.id, pr_ref: f.pr.value, target_branch: f.branch.value, title: f.title.value, accepted_commit_sha: commit.value, production_deployment_ref: f.dep.value, max_fee_cents: cents, currency: cur.value,
       health_criteria: { services: f.svc.value.split(',').map((s) => s.trim()).filter(Boolean), max_error_rate: Number(f.err.value) / 100, max_p95_ms: Number(f.p95.value), require_checks_pass: true, min_observations_per_day: Number(f.minobs.value), grace_hours: Number(f.grace.value) },
       qualifying_severities: sevBoxes.filter((c) => c.checked).map((c) => c.dataset.sev), covered_defect_definition: def.value, exclusions: excl.value.split('\n').map((s) => s.trim()).filter(Boolean),
       reviewers: mode.value === 'DUAL_TECH_LEADS' ? { mode: 'DUAL_TECH_LEADS', tech_lead_user_ids: [l1.value, l2.value] } : { mode: 'NAMED_REVIEWER', reviewer_user_id: nr.value } };
@@ -128,13 +138,13 @@ async function newAgreement() {
       h('div', { class: 'card' }, h('h3', null, 'Change & client'), h('label', null, 'Client'), clientSel,
         h('label', null, 'Repository'), h('input', { value: `${repo.name} (connected fixture repository)`, disabled: true }), inp('pr', 'Change / PR', T?.pr_ref), inp('title', 'Title', T?.title), inp('branch', 'Target branch', T?.target_branch || 'main'),
         h('label', null, 'Accepted commit'), commit, inp('dep', 'Production deployment identifier', T?.production_deployment_ref)),
-      h('div', { class: 'card' }, h('h3', null, 'Fee'), inp('fee', 'Maximum contractual fee (USD)', T ? (T.max_fee_cents / 100).toFixed(2) : ''), preview, h('p', { class: 'small mut' }, 'USD only · 30 consecutive 24-hour UTC periods from the production deployment · integer cents.'),
+      h('div', { class: 'card' }, h('h3', null, 'Fee'), h('label', null, 'Billing currency (fixed once payment is authorized)'), cur, inp('fee', 'Maximum contractual fee', T ? (T.max_fee_cents / 100).toFixed(2) : ''), preview, h('p', { class: 'small mut' }, 'USD, EUR or GBP · the client is charged in this currency by Stripe · 30 consecutive 24-hour UTC periods from the production deployment · integer minor units (cents/pence).'),
         h('h3', { style: 'margin-top:20px' }, 'Health criteria'), inp('svc', 'Monitored services (comma-separated)', (hc.services || ['billing-api']).join(', ')), inp('err', 'Max error rate (%)', ((hc.max_error_rate ?? 0.02) * 100).toString(), 'number'), inp('p95', 'Max p95 latency (ms)', hc.max_p95_ms ?? 800, 'number'), inp('minobs', 'Min valid observations per day', hc.min_observations_per_day ?? 2, 'number'), inp('grace', 'Telemetry / incident-reporting grace (hours)', hc.grace_hours ?? 6, 'number'))),
     h('div', { class: 'card' }, h('h3', null, 'Incidents, defects & reviewers'), h('label', null, 'Severities that pause billing'), h('div', null, sevBoxes.map((c) => h('label', { style: 'display:inline-flex;gap:6px;margin-right:14px' }, c, c.dataset.sev))),
       h('label', null, 'Covered-defect definition'), def, h('label', null, 'Explicit exclusions (one per line)'), excl,
       h('label', null, 'Reviewer configuration'), mode, dualBox, namedBox, h('p', { class: 'small mut' }, 'AI can investigate but can never approve or reject a defect.')),
     submit);
-  upd(); f.fee.addEventListener('input', upd);
+  upd(); f.fee.addEventListener('input', upd); cur.addEventListener('change', upd);
 }
 
 // ---------- agreement detail ----------
@@ -142,6 +152,7 @@ let TAB = 'overview'; let SELDAY = null;
 async function agreementPage(id, query) {
   const d = await api('GET', `/api/agreements/${id}`);
   const a = d.agreement, T = d.terms, tot = d.totals;
+  const usd = curOf(d); // every amount on this page is in the agreement's own currency
   if (poll) { clearInterval(poll); poll = null; }
   if (query.includes('checkout=return') && a.payment_status !== 'AUTHORIZED') {
     let n = 0; poll = setInterval(async () => { n++; const x = await api('GET', `/api/agreements/${id}`).catch(() => null); if ((x && x.agreement.payment_status === 'AUTHORIZED') || n > 30) { clearInterval(poll); poll = null; route(); } }, 2000);
@@ -165,6 +176,7 @@ async function agreementPage(id, query) {
 }
 
 function actions(d, id) {
+  const usd = curOf(d);
   const a = d.agreement, el = []; const latest = d.versions[d.versions.length - 1].version;
   const accepted = d.acceptances.filter((x) => x.version === latest).map((x) => x.party);
   const needsAcceptance = a.status === 'PROPOSED' || latest > d.effective_version;
@@ -202,11 +214,11 @@ function actions(d, id) {
 }
 
 function termsTab(d) {
-  const T = d.terms;
+  const T = d.terms, usd = curOf(d), cur = T.currency || 'USD';
   return h('div', { class: 'grid g2' },
     h('div', { class: 'card' }, h('h3', null, 'Commercial terms'), h('dl', { class: 'kv' },
-      kv('Maximum fee', usd(T.max_fee_cents) + ' USD'), kv('Daily allocation', `${usd(T.daily_allocation_cents[0])} (sum of 30 days = ${usd(T.daily_allocation_cents.reduce((a, b) => a + b, 0))})`), kv('Period', '30 consecutive 24-hour UTC periods from production deployment; fixed, never extended'),
-      kv('Billing cycle', 'Monthly via Stripe (metered, $0.01 per unit = 1¢)'), kv('Repository', `${T.repository_id} · ${T.target_branch}`), kv('Accepted commit', T.accepted_commit_sha), kv('Deployment id', T.production_deployment_ref),
+      kv('Maximum fee', `${usd(T.max_fee_cents)} ${cur}`), kv('Billing currency', `${cur} · frozen once payment authorization starts; Stripe charges the client in ${cur}`), kv('Daily allocation', `${usd(T.daily_allocation_cents[0])} (sum of 30 days = ${usd(T.daily_allocation_cents.reduce((a, b) => a + b, 0))})`), kv('Period', '30 consecutive 24-hour UTC periods from production deployment; fixed, never extended'),
+      kv('Billing cycle', `Monthly via Stripe (metered, ${usd(1)} per unit = one minor unit of ${cur})`), kv('Repository', `${T.repository_id} · ${T.target_branch}`), kv('Accepted commit', T.accepted_commit_sha), kv('Deployment id', T.production_deployment_ref),
       kv('Health criteria', `error rate ≤ ${(T.health_criteria.max_error_rate * 100).toFixed(1)}%, p95 ≤ ${T.health_criteria.max_p95_ms} ms, required checks pass, ≥ ${T.health_criteria.min_observations_per_day} valid observations/day, ${T.health_criteria.grace_hours}h grace; services: ${T.health_criteria.services.join(', ')}`),
       kv('Qualifying severities', T.qualifying_severities.join(', ')), kv('Day affected if', 'incident overlaps the day for any positive duration (half-open UTC windows)'))),
     h('div', { class: 'card' }, h('h3', null, 'Covered defect & exclusions'), h('p', null, T.covered_defect_definition), h('ul', null, T.exclusions.map((e) => h('li', null, e))),
@@ -222,11 +234,11 @@ function incidentsTab(d) {
 }
 
 function billingTab(d, id) {
-  const b = d.billing, rec = b.reconciliation; const prev = h('div');
+  const b = d.billing, rec = b.reconciliation; const prev = h('div'); const usd = curOf(d), cur = d.terms.currency || 'USD';
   const th = (arr) => h('thead', null, h('tr', null, arr.map((x) => h('th', null, x))));
   return h('div', null,
     h('div', { class: 'grid g2' },
-      h('div', { class: 'card' }, h('h3', null, 'Stripe objects (sandbox)'), h('dl', { class: 'kv' }, kv('Customer', b.customer ? [b.customer.id, ' ', h('a', { href: `https://dashboard.stripe.com/test/customers/${b.customer.id}`, target: '_blank', rel: 'noopener' }, 'open in Stripe Dashboard')] : '—'), kv('Subscription', b.subscription ? `${b.subscription.id} · ${b.subscription.status}` : '—'), kv('Meter', 'vested_earned_cents · SUM · $0.01/unit'), kv('Payment authorization', d.agreement.payment_status)),
+      h('div', { class: 'card' }, h('h3', null, 'Stripe objects (sandbox)'), h('dl', { class: 'kv' }, kv('Customer', b.customer ? [b.customer.id, ' ', h('a', { href: `https://dashboard.stripe.com/test/customers/${b.customer.id}`, target: '_blank', rel: 'noopener' }, 'open in Stripe Dashboard')] : '—'), kv('Subscription', b.subscription ? `${b.subscription.id} · ${b.subscription.status}` : '—'), kv('Meter', `vested_earned_cents · SUM · ${usd(1)}/unit (${cur} price)`), kv('Payment authorization', d.agreement.payment_status)),
         h('p', { class: 'small mut' }, 'The agency’s Stripe account is the merchant. Vested holds no funds: no escrow, transfers, payouts or Connect.')),
       h('div', { class: 'card' }, h('h3', null, 'Ledger ↔ Stripe reconciliation'), rec ? h('dl', { class: 'kv' }, kv('Vested ledger (net)', usd(rec.ledger_net_cents)), kv('Submitted to Stripe', usd(rec.submitted_to_stripe_cents)), kv('Not yet sent', `${usd(rec.unsent_cents)} (${rec.unsent_items} items)`), kv('Stripe-reported usage', rec.stripe_reported_cents == null ? 'unavailable' : usd(rec.stripe_reported_cents)), kv('Ledger = submitted + unsent', rec.ledger_matches_submitted ? h('b', { class: 'ok-t' }, 'yes') : h('b', { class: 'err' }, 'NO'))) : '—', h('p', { class: 'small mut' }, 'Stripe aggregates meter events asynchronously; a short lag is expected. The Vested ledger is the source of truth.'))),
     h('div', { class: 'card' }, h('div', { class: 'row', style: 'justify-content:space-between' }, h('h3', null, 'Upcoming invoice preview'), h('button', { class: 'btn sm ghost', onclick: async (ev) => { const btn = ev.currentTarget; btn.disabled = true; try { const p = await api('GET', `/api/agreements/${id}/invoice-preview`); prev.replaceChildren(h('div', { class: 'note' }, h('b', null, p.label), h('div', null, `Stripe preview total: ${usd(p.stripe_preview_total_cents)} · Vested ledger submitted: ${usd(p.ledger_submitted_cents)} · ${p.in_sync ? 'in sync' : 'OUT OF SYNC'}`), p.caveat && h('div', { class: 'small' }, p.caveat))); } catch (e) { toast(e.message, true); } btn.disabled = false; } }, 'Generate preview')), prev,
@@ -278,7 +290,7 @@ function adjudication(d, ag, incId) {
   return h('div', { class: 'card', style: 'background:#fffdf6' },
     h('div', { class: 'row', style: 'justify-content:space-between' }, h('b', null, `Agreement ${short(ag.agreement_id)}…`), chip(ag.review_status, tone(ag.review_status))),
     h('p', { class: 'small' }, h('b', null, 'Covered defect: '), ag.covered_defect_definition), h('p', { class: 'small' }, h('b', null, 'Exclusions: '), ag.exclusions.join('; ')),
-    h('p', { class: 'small' }, `Required approvals: ${ag.required_approvals} (${ag.reviewer_mode === 'DUAL_TECH_LEADS' ? 'both technical leads' : 'named independent reviewer'}). Affected days: ${ag.affected_days.map((x) => 'D' + x.day_index).join(', ') || 'none'} = ${usd(excl)}. Confirming excludes these days permanently; ruling not-covered releases them to billable.`),
+    h('p', { class: 'small' }, `Required approvals: ${ag.required_approvals} (${ag.reviewer_mode === 'DUAL_TECH_LEADS' ? 'both technical leads' : 'named independent reviewer'}). Affected days: ${ag.affected_days.map((x) => 'D' + x.day_index).join(', ') || 'none'} = ${money(excl, ag.currency)}. Confirming excludes these days permanently; ruling not-covered releases them to billable.`),
     ag.designated.map((r) => { const x = decs.find((y) => y.user_id === r.id); return h('div', { class: 'sig' }, h('b', null, r.name), x ? h('span', null, chip(x.outcome, tone(x.outcome)), ' ', h('span', { class: 'small mut' }, dt(x.created_at)), x.note && h('span', { class: 'small' }, ' — ' + x.note)) : h('span', { class: 'chip' }, 'awaiting decision')); }),
     ag.i_can_review && !mine && ['PENDING_REVIEW', 'UNRESOLVED'].includes(ag.review_status) ? (d.incident.status === 'RESOLVED' ? h('div', { style: 'margin-top:12px' }, note, h('div', { class: 'row', style: 'margin-top:8px' }, btn('CONFIRMED_COVERED_DEFECT', 'danger', 'Confirm covered defect'), btn('NOT_COVERED', '', 'Not covered'), btn('UNRESOLVED', 'ghost', 'Unresolved'))) : h('div', { class: 'note' }, 'The incident must be resolved with verified remediation before adjudication, so the affected days are known.')) : null,
     !ag.i_can_review && h('p', { class: 'small mut' }, 'Only designated reviewers can decide.'));

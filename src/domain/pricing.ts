@@ -26,4 +26,14 @@ export function overlaps(aStart: Date, aEnd: Date, bStart: Date, bEnd: Date): bo
   return aStart.getTime() < bEnd.getTime() && bStart.getTime() < aEnd.getTime();
 }
 
-export const fmtUsd = (cents: number) => `$${(cents / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+/**
+ * Supported billing currencies. All are two-decimal currencies, so every amount stays an integer count of minor units
+ * (cents / euro cents / pence) and 1 meter unit = 1 minor unit. Zero-decimal (JPY) or three-decimal (KWD) currencies are
+ * deliberately excluded: they would need a different unit scale.
+ */
+export const CURRENCIES = ['USD', 'EUR', 'GBP'] as const;
+export type Currency = (typeof CURRENCIES)[number];
+const SYMBOL: Record<Currency, string> = { USD: '$', EUR: '€', GBP: '£' };
+export const fmtMoney = (minor: number, currency: Currency = 'USD') =>
+  `${minor < 0 ? '-' : ''}${SYMBOL[currency]}${(Math.abs(minor) / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+export const fmtUsd = (cents: number) => fmtMoney(cents, 'USD');

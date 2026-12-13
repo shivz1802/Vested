@@ -64,7 +64,9 @@ describe('G. security & isolation (HTTP)', () => {
     const r = await call(ada, 'POST', '/api/agreements', { ...DEMO_TERMS(), pr_ref: 'PR-EVIL', daily_allocation_cents: Array(30).fill(99_999_999), currency: 'EUR', reliability_days: 3000 });
     expect(r.status).toBe(200);
     const d = await call(ada, 'GET', `/api/agreements/${r.json.id}`);
-    expect(d.json.terms.daily_allocation_cents.every((x: number) => x === 10000)).toBe(true); expect(d.json.terms.currency).toBe('USD'); expect(d.json.terms.reliability_days).toBe(30);
+    // currency is a negotiated term (USD/EUR/GBP), so EUR is kept; computed amounts and the period are still server-side
+    expect(d.json.terms.daily_allocation_cents.every((x: number) => x === 10000)).toBe(true); expect(d.json.terms.currency).toBe('EUR'); expect(d.json.terms.reliability_days).toBe(30);
+    expect((await call(ada, 'POST', '/api/agreements', { ...DEMO_TERMS(), pr_ref: 'PR-JPY', currency: 'JPY' })).status).toBe(422);
   });
   it('input validation at the boundary: bad amounts, SHAs, malicious repo identifiers, bad JSON, wrong content type', async () => {
     const ada = await login('ada@demo-agency.test');
@@ -117,6 +119,14 @@ describe('G. security & isolation (HTTP)', () => {
     expect((await call(j1.cookie, 'POST', `/api/demo/${j1.id}/view-as`, { user_id: ppl2[0].id })).status).toBe(403);
     const ppl1 = (await call(j1.cookie, 'GET', `/api/demo/${j1.id}/people`)).json; expect(ppl1.length).toBe(4);
     expect((await call(j1.cookie, 'POST', '/api/demo/reset')).status).toBe(404);
+  });
+  it('Start demo in EUR/GBP: the agreement, list and config carry the currency; unsupported currencies are rejected', async () => {
+    const post = (body: string) => fetch(base + '/api/demo/start', { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+    const r = await post(JSON.stringify({ currency: 'EUR' })); const ck = (r.headers.get('set-cookie') ?? '').split(';')[0]; const id = (await r.json()).agreement_id;
+    expect((await call(ck, 'GET', `/api/agreements/${id}`)).json.terms.currency).toBe('EUR');
+    expect((await call(ck, 'GET', '/api/agreements')).json.find((x: any) => x.id === id).currency).toBe('EUR');
+    expect((await call(ck, 'GET', '/api/config')).json.currencies).toEqual(['USD', 'EUR', 'GBP']);
+    expect((await post(JSON.stringify({ currency: 'JPY' }))).status).toBe(422);
   });
   it('rate limiting: repeated login attempts get 429', async () => {
     resetRateLimits(); let last = 0;

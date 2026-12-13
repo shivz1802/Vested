@@ -1,5 +1,5 @@
 import type { Db, Queryable } from '../db/db.js';
-import { audit, newId } from './common.js';
+import { audit, effectiveTerms, newId } from './common.js';
 import type { StripeEvent, StripeGateway } from '../stripe/gateway.js';
 import { tryActivate } from './agreements.js';
 import { transition } from './accrual.js';
@@ -64,6 +64,13 @@ async function dispatch(q: Queryable, ev: StripeEvent, pre: any) {
       const sub = pre.sub;
       const ok = sub && ['active', 'trialing'].includes(sub.status) && !!sub.default_payment_method;
       await upsertSub(q, ev, a, sub, o.id);
+      // Fail closed: the subscription must bill in the agreement's currency, or nothing is authorized.
+      const agreed = (await effectiveTerms(q, a.id)).terms.currency ?? 'USD';
+      if (ok && sub.currency !== agreed) {
+        await q.query(`UPDATE agreements SET payment_status='REQUIRES_ATTENTION' WHERE id=$1`, [a.id]);
+        await audit(q, 'stripe', 'PAYMENT_CURRENCY_MISMATCH', 'agreement', a.id, a.id, { agreement_currency: agreed, subscription_currency: sub.currency || 'unknown', subscription: sub.id });
+        return;
+      }
       if (!ok) { await q.query(`UPDATE agreements SET payment_status='REQUIRES_ATTENTION' WHERE id=$1`, [a.id]); await audit(q, 'stripe', 'PAYMENT_AUTHORIZATION_NOT_VERIFIED', 'agreement', a.id, a.id, { status: sub?.status }); return; }
       if (a.payment_status !== 'AUTHORIZED') {
         await q.query(`UPDATE agreements SET payment_status='AUTHORIZED', payment_authorized_at=COALESCE(payment_authorized_at, now()) WHERE id=$1`, [a.id]);
@@ -104,12 +111,18 @@ async function dispatch(q: Queryable, ev: StripeEvent, pre: any) {
       if (ev.type === 'invoice.paid' && o.status !== 'paid') { await audit(q, 'stripe', 'INVOICE_PAID_EVENT_NOT_VERIFIED', 'stripe_invoice', o.id, a.id, { status: o.status }); return; }
       const usage = pStart && pEnd ? (await q.query<any>(`SELECT COALESCE(SUM(value_cents),0)::int c FROM stripe_meter_events WHERE agreement_id=$1 AND status='SUBMITTED' AND stripe_timestamp >= $2 AND stripe_timestamp < $3`, [a.id, pStart, pEnd])).rows[0].c as number : null;
       const lineTotal = Array.isArray(o.lines?.data) && o.lines.data.length ? o.lines.data.reduce((t: number, l: any) => t + (l.amount ?? 0), 0) : null;
-      const reconciled = usage !== null && lineTotal !== null ? usage === lineTotal : null;
-      await q.query(`INSERT INTO stripe_invoices(id,agreement_id,customer_id,subscription_id,status,amount_due,amount_paid,period_start,period_end,ledger_total_cents,reconciled,last_event_created)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (id) DO UPDATE SET status=EXCLUDED.status, amount_due=EXCLUDED.amount_due, amount_paid=EXCLUDED.amount_paid, period_start=EXCLUDED.period_start, period_end=EXCLUDED.period_end, ledger_total_cents=EXCLUDED.ledger_total_cents, reconciled=EXCLUDED.reconciled, last_event_created=EXCLUDED.last_event_created, updated_at=now()`,
-        [o.id, a.id, custId, typeof o.subscription === 'string' ? o.subscription : null, status, o.amount_due ?? null, o.amount_paid ?? null, pStart, pEnd, usage, reconciled, ev.created]);
+      // Amounts are only comparable in the same currency: an invoice in another currency can never count as reconciled.
+      const invCurrency = o.currency ? String(o.currency).toUpperCase() : null;
+      const agreed = (await effectiveTerms(q, a.id)).terms.currency ?? 'USD';
+      const currencyMismatch = invCurrency !== null && invCurrency !== agreed;
+      if (currencyMismatch) await audit(q, 'stripe', 'INVOICE_CURRENCY_MISMATCH', 'stripe_invoice', o.id, a.id, { agreement_currency: agreed, invoice_currency: invCurrency });
+      const reconciled = currencyMismatch ? false : usage !== null && lineTotal !== null ? usage === lineTotal : null;
+      await q.query(`INSERT INTO stripe_invoices(id,agreement_id,customer_id,subscription_id,status,amount_due,amount_paid,period_start,period_end,ledger_total_cents,reconciled,last_event_created,currency)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT (id) DO UPDATE SET status=EXCLUDED.status, amount_due=EXCLUDED.amount_due, amount_paid=EXCLUDED.amount_paid, period_start=EXCLUDED.period_start, period_end=EXCLUDED.period_end, ledger_total_cents=EXCLUDED.ledger_total_cents, reconciled=EXCLUDED.reconciled, last_event_created=EXCLUDED.last_event_created, currency=COALESCE(EXCLUDED.currency, stripe_invoices.currency), updated_at=now()`,
+        [o.id, a.id, custId, typeof o.subscription === 'string' ? o.subscription : null, status, o.amount_due ?? null, o.amount_paid ?? null, pStart, pEnd, usage, reconciled, ev.created, invCurrency]);
       // V2: ONLY the final invoice created at close can mark the agreement PAID (a $0 setup invoice never can).
-      if (ev.type !== 'invoice.finalized') {
+      // An amount in another currency is never recorded as the agreed fee being paid: it stays flagged for a human.
+      if (ev.type !== 'invoice.finalized' && !currencyMismatch) {
         const isFinal = o.id === a.final_invoice_id || (a.final_payment === 'CLOSING' && !a.final_invoice_id && o.billing_reason === 'subscription_cancel');
         if (isFinal) {
           if (ev.type === 'invoice.paid' && o.status === 'paid' && (o.amount_paid ?? 0) > 0) {
@@ -125,7 +138,7 @@ async function dispatch(q: Queryable, ev: StripeEvent, pre: any) {
         const days = (await q.query<any>(`SELECT d.* FROM contract_days d JOIN billing_ledger l ON l.contract_day_id=d.id AND l.entry_type='ACCRUAL' JOIN stripe_meter_events m ON m.ledger_id=l.id WHERE d.agreement_id=$1 AND m.status='SUBMITTED' AND m.stripe_timestamp >= $2 AND m.stripe_timestamp < $3 ORDER BY d.day_index`, [a.id, pStart, pEnd])).rows;
         for (const d of days) {
           if (d.state === 'METER_SUBMITTED') await transition(q, d, 'INVOICED', `included in Stripe invoice ${o.id}`, 'stripe');
-          if (status === 'paid' && d.state === 'INVOICED') await transition(q, d, 'PAID', `Stripe invoice ${o.id} paid (verified status=paid)`, 'stripe');
+          if (status === 'paid' && !currencyMismatch && d.state === 'INVOICED') await transition(q, d, 'PAID', `Stripe invoice ${o.id} paid (verified status=paid)`, 'stripe');
         }
       }
       if (ev.type === 'invoice.payment_failed') {
