@@ -1,4 +1,5 @@
 import type { Db, Queryable } from '../db/db.js';
+import { emit } from '../notify/notifier.js';
 import { HttpError, Principal, audit, effectiveTerms, getAgreementFor, newId } from './common.js';
 import { resolveReview, designatedIds, primaryIds, backupIds, withHandoffs, addUtcBusinessDays, HANDOFF_BUSINESS_DAYS, ESCALATION_DAYS, type Outcome, type Decision, type ReviewerConfig } from '../domain/adjudication.js';
 import { finalizeAccrual, transition } from './accrual.js';
@@ -66,6 +67,7 @@ export async function reevaluateReview(q: Queryable, a: any, inc: any, actor: st
     }
   }
   await audit(q, actor, 'REVIEW_RESOLVED', 'incident', inc.id, a.id, { ...res });
+  await emit(q, 'DECISION_MADE', { key: `decision:${inc.id}:${a.id}`, agreementId: a.id, incidentId: inc.id, message: `${inc.ref}: reviewers decided ${res.status.replaceAll('_', ' ').toLowerCase()}.` });
   return res;
 }
 
@@ -95,8 +97,8 @@ export async function applyHandoffs(q: Queryable, a: any, inc: any, cfg: Reviewe
     await audit(q, actor, 'REVIEWER_HANDOFF', 'incident', inc.id, a.id, { from_user_id: primary, to_user_id: backup, deadline: deadline.toISOString(), business_days: HANDOFF_BUSINESS_DAYS });
     const names = (await q.query<any>('SELECT id,name FROM users WHERE id = ANY($1::text[])', [[primary, backup]])).rows;
     const nm = (id: string) => names.find((u: any) => u.id === id)?.name ?? id;
-    for (const org of [a.agency_org_id, a.client_org_id]) await q.query('INSERT INTO notifications(id,org_id,agreement_id,kind,message) VALUES ($1,$2,$3,$4,$5)', [newId('ntf'), org, a.id, 'REVIEWER_HANDOFF',
-      `${inc.ref}: ${nm(primary)} did not decide within ${HANDOFF_BUSINESS_DAYS} business days; the decision moved to backup reviewer ${nm(backup)}. Affected days stay unbilled.`]);
+    await emit(q, 'REVIEWER_HANDOFF', { key: `handoff:${inc.id}:${a.id}:${primary}`, agreementId: a.id, incidentId: inc.id,
+      message: `${inc.ref}: ${nm(primary)} did not decide within ${HANDOFF_BUSINESS_DAYS} business days; the decision moved to backup reviewer ${nm(backup)}. Affected days stay unbilled.` });
   }
   return existing;
 }

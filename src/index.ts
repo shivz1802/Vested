@@ -9,6 +9,8 @@ import { processOutbox } from './services/billing.js';
 import { runAccrual } from './services/accrual.js';
 import { emailFromEnv } from './notify/email.js';
 import { githubFromEnv } from './github/client.js';
+import { processNotifications } from './notify/notifier.js';
+import { RealSlack } from './notify/slack.js';
 import { processIntegrationOutbox, reconcileGithubDeployments } from './github/deploys.js';
 
 assertSafeProductionConfig();
@@ -37,5 +39,10 @@ setInterval(async () => {
 setInterval(() => { processIntegrationOutbox(db, github).catch((e) => console.error('[github] outbox', e.message)); }, 30_000).unref();
 const reconcile = () => reconcileGithubDeployments(db, github).catch((e) => console.error('[github] reconcile', e.message));
 setTimeout(reconcile, 120_000).unref(); setInterval(reconcile, 24 * 3600_000).unref();
+
+// Notifications: deliver queued email/Slack messages (each org opts in per channel; messages carry a link only).
+const slack = new RealSlack();
+if (!process.env.SLACK_WEBHOOK_URL) console.log('[notify] SLACK_WEBHOOK_URL not set: Slack goes only to organizations that saved their own webhook.');
+setInterval(() => { processNotifications(db, { email, slack, slackDefaultUrl: process.env.SLACK_WEBHOOK_URL }).catch((e) => console.error('[notify]', e.message)); }, 15_000).unref();
 
 app.listen(config.port, () => console.log(`Vested listening on :${config.port}  demo=${config.demoMode} stripe=${!!config.stripeSecretKey} ai=${!!llm}`));

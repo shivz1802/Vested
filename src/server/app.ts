@@ -24,6 +24,7 @@ import type { EmailTransport } from '../notify/email.js';
 import type { GitHub } from '../github/client.js';
 import { FULL_NAME } from '../github/client.js';
 import { handleGithubWebhook, syncCommit } from '../github/deploys.js';
+import { SLACK_URL } from '../notify/slack.js';
 import { sha256, newId, audit } from '../services/common.js';
 
 export interface Deps { db: Db; stripe: StripeGateway; llm: Llm | null; email?: EmailTransport | null; github?: GitHub | null }
@@ -131,6 +132,31 @@ export function createApp(deps: Deps) {
   }));
   app.post('/api/auth/logout', (_req, res) => { res.setHeader('Set-Cookie', clearCookies()); res.json({ ok: true }); });
   app.get('/api/me', wrap(async (req) => { const p = need(req); const orgs = (await db.query<any>('SELECT id,name,kind FROM organizations WHERE id = ANY($1::text[])', [p.memberships.map((m) => m.org_id)])).rows; return { user: { id: p.userId, name: p.name, email: p.email }, memberships: p.memberships, orgs, demo_session: !!req.session?.demo, demo_visitor: config.demoMode && !!req.session?.demo && isVisitorUser(p.userId) }; }));
+
+  // ---------- notification channels (each org picks; admins of that org only) ----------
+  const orgAdmin = (req: Request) => {
+    const p = need(req); const orgId = param(req, 'id');
+    const m = p.memberships.find((x) => x.org_id === orgId);
+    if (!m) throw new HttpError(404, 'organization not found');
+    if (m.role !== 'admin') throw new HttpError(403, 'only an admin of this organization can change notifications');
+    return { p, orgId };
+  };
+  const showSettings = async (orgId: string) => {
+    const r = (await db.query<any>('SELECT in_app, email, slack, slack_webhook_url FROM notification_settings WHERE org_id=$1', [orgId])).rows[0] ?? { in_app: true, email: false, slack: false, slack_webhook_url: null };
+    return { in_app: r.in_app, email: r.email, slack: r.slack, slack_webhook_configured: !!r.slack_webhook_url || !!process.env.SLACK_WEBHOOK_URL, email_available: !!deps.email };
+  };
+  app.get('/api/orgs/:id/notification-settings', wrap(async (req) => showSettings(orgAdmin(req).orgId)));
+  app.put('/api/orgs/:id/notification-settings', wrap(async (req) => {
+    const { p, orgId } = orgAdmin(req);
+    const b = z.object({ in_app: z.boolean().optional(), email: z.boolean().optional(), slack: z.boolean().optional(),
+      slack_webhook_url: z.string().regex(SLACK_URL, 'must be a https://hooks.slack.com/services/... URL').nullable().optional() }).strict().parse(req.body);
+    const cur = (await db.query<any>('SELECT * FROM notification_settings WHERE org_id=$1', [orgId])).rows[0] ?? { in_app: true, email: false, slack: false, slack_webhook_url: null };
+    const next = { in_app: b.in_app ?? cur.in_app, email: b.email ?? cur.email, slack: b.slack ?? cur.slack, url: b.slack_webhook_url === undefined ? cur.slack_webhook_url : b.slack_webhook_url };
+    await db.query(`INSERT INTO notification_settings(org_id,in_app,email,slack,slack_webhook_url,updated_at) VALUES ($1,$2,$3,$4,$5,now())
+      ON CONFLICT (org_id) DO UPDATE SET in_app=$2, email=$3, slack=$4, slack_webhook_url=$5, updated_at=now()`, [orgId, next.in_app, next.email, next.slack, next.url]);
+    await audit(db, p.userId, 'NOTIFICATION_SETTINGS_CHANGED', 'organization', orgId, null, { in_app: next.in_app, email: next.email, slack: next.slack, slack_webhook_set: !!next.url });
+    return showSettings(orgId);
+  }));
 
   // ---------- directory (for agreement creation; agency admins only) ----------
   app.get('/api/directory', wrap(async (req) => {

@@ -1,4 +1,5 @@
 import type { Db, Queryable } from '../db/db.js';
+import { emit } from '../notify/notifier.js';
 import { audit, effectiveTerms, newId } from './common.js';
 import type { StripeEvent, StripeGateway } from '../stripe/gateway.js';
 import { tryActivate } from './agreements.js';
@@ -146,10 +147,11 @@ async function dispatch(q: Queryable, ev: StripeEvent, pre: any) {
       if (ev.type === 'invoice.payment_failed') {
         await q.query(`UPDATE agreements SET payment_status='REQUIRES_ATTENTION' WHERE id=$1 AND payment_status='AUTHORIZED'`, [a.id]);
         await q.query(`UPDATE organizations SET payment_health='REQUIRES_ATTENTION' WHERE id=$1`, [a.client_org_id]);
-        await notify(q, a, 'PAYMENT_FAILED', `Payment for invoice ${o.id} failed. Earned fees are preserved; the client must update their payment method.`);
+        await emit(q, 'PAYMENT_FAILED', { key: `payment_failed:${o.id}`, agreementId: a.id, message: `Payment for invoice ${o.id} failed. Earned fees are preserved; the client must update their payment method.` });
         await audit(q, 'stripe', 'INVOICE_PAYMENT_FAILED', 'stripe_invoice', o.id, a.id, {});
       } else if (ev.type === 'invoice.paid') {
         await audit(q, 'stripe', 'INVOICE_PAID', 'stripe_invoice', o.id, a.id, { amount_paid: o.amount_paid, ledger_usage_cents: usage, reconciled });
+        await emit(q, 'INVOICE_PAID', { key: `invoice_paid:${o.id}`, agreementId: a.id, message: `Invoice ${o.id} was paid (verified by Stripe).` });
         const unpaid = (await q.query<any>(`SELECT 1 FROM stripe_invoices WHERE customer_id=$1 AND status='open'`, [custId])).rows[0];
         if (!unpaid) { await q.query(`UPDATE organizations SET payment_health='OK' WHERE id=$1`, [a.client_org_id]); await q.query(`UPDATE agreements SET payment_status='AUTHORIZED' WHERE id=$1 AND payment_status='REQUIRES_ATTENTION'`, [a.id]); }
       }

@@ -158,7 +158,23 @@ async function dashboard() {
         h('td', null, h('a', { href: `#/agreements/${a.id}` }, a.title), h('div', { class: 'small mut' }, a.pr_ref)), h('td', null, h('div', null, a.agency_name), h('div', { class: 'small mut' }, 'for ' + a.client_name)),
         h('td', null, chip(a.status), ' ', a.payment_status !== 'AUTHORIZED' && chip(a.payment_status, a.payment_status === 'REQUIRES_ATTENTION' ? 'bad' : 'warn')),
         h('td', { class: 'num' }, money(a.max_fee_cents, a.currency)), h('td', { class: 'num' }, money(a.earned_cents, a.currency)), h('td', { class: 'num' }, `${a.healthy_days}/30`), h('td', { class: 'num' }, a.open_incidents ? chip(a.open_incidents + ' open', 'bad') : '0')))))) :
-      h('div', { class: 'card' }, h('p', null, 'No agreements yet.'), isAgencyAdmin ? h('a', { class: 'btn', href: '#/new' }, 'Create the Northstar agreement') : null));
+      h('div', { class: 'card' }, h('p', null, 'No agreements yet.'), isAgencyAdmin ? h('a', { class: 'btn', href: '#/new' }, 'Create the Northstar agreement') : null),
+    ...ME.memberships.filter((m) => m.role === 'admin').map((m) => notificationSettings(m.org_id, (ME.orgs.find((o) => o.id === m.org_id) || {}).name)));
+}
+
+// Each organization picks its channels. Email/Slack messages carry only the event name and a link.
+function notificationSettings(orgId, orgName) {
+  const box = h('div', { class: 'card', style: 'margin-top:20px;max-width:640px' }, h('p', { class: 'small mut' }, 'Loading notification settings…'));
+  api('GET', `/api/orgs/${orgId}/notification-settings`).then((st) => {
+    const cb = (k, label, disabled) => { const c = h('input', { type: 'checkbox', style: 'width:auto' }); c.checked = st[k]; c.disabled = !!disabled; c.dataset.k = k; return [c, h('label', { style: 'display:inline-flex;gap:6px;margin-right:14px' }, c, label)]; };
+    const [inApp, l1] = cb('in_app', 'In-app'), [email, l2] = cb('email', st.email_available ? 'Email' : 'Email (not configured here)', !st.email_available && !st.email), [slack, l3] = cb('slack', 'Slack');
+    const url = h('input', { type: 'url', placeholder: st.slack_webhook_configured ? 'Slack webhook saved (enter a new one to replace)' : 'https://hooks.slack.com/services/…', 'aria-label': 'Slack incoming webhook URL' });
+    const save = h('button', { class: 'btn sm' }, 'Save');
+    save.onclick = async () => { if (save.disabled) return; setBusy(save, true); try { const body = { in_app: inApp.checked, email: email.checked, slack: slack.checked }; if (url.value.trim()) body.slack_webhook_url = url.value.trim(); await api('PUT', `/api/orgs/${orgId}/notification-settings`, body); url.value = ''; toast('Notification settings saved'); } catch (e) { toast(e.message, true); } finally { setBusy(save, false); } };
+    box.replaceChildren(h('h3', null, `Notifications · ${orgName || orgId}`), h('p', { class: 'small mut' }, 'Incident opened, change paused, fix deployed, vote needed, decision made, reviewer hand-off, invoice paid, payment failed. Email and Slack carry only a link, never code or evidence.'),
+      h('div', null, l1, l2, l3), url, h('div', { class: 'row', style: 'margin-top:8px' }, save));
+  }).catch(() => box.replaceChildren(h('p', { class: 'small mut' }, 'Notification settings are unavailable.')));
+  return box;
 }
 
 // ---------- new agreement ----------

@@ -138,7 +138,7 @@ describe('G. security & isolation (HTTP)', () => {
     const src = fs.readFileSync('src/server/app.ts', 'utf8'); expect(src).not.toMatch(/multer|busboy|formidable|multipart/i);
     // Outbound HTTP lives in a short allowlist of adapters, each with a FIXED host (never request data): the optional LLM adapter
     // (operator's LLM_BASE_URL) and the notifiers/integrations below. Everything else in src/ makes no HTTP calls.
-    const FIXED_HOST: Record<string, RegExp> = { 'notify/email.ts': /fetch\('https:\/\/api\.resend\.com\/emails'/, 'github/client.ts': /fetch\('https:\/\/api\.github\.com' \+ path/ };
+    const FIXED_HOST: Record<string, RegExp> = { 'notify/email.ts': /fetch\('https:\/\/api\.resend\.com\/emails'/, 'github/client.ts': /fetch\('https:\/\/api\.github\.com' \+ path/, 'notify/slack.ts': /if \(!SLACK_URL\.test\(url\)\) throw[^\n]*\n\s*const r = await fetch\(url/ };
     for (const [f, re] of Object.entries(FIXED_HOST)) { const t = fs.readFileSync('src/' + f, 'utf8'); expect(t, f).toMatch(re); expect(t, f).not.toMatch(/\breq\b|express/); }
     const allowed = (f: string) => /(^|[\\/])ai[\\/]llm\.ts$/.test(f) || Object.keys(FIXED_HOST).some((k) => f.replace(/\\/g, '/') === k);
     const files = (fs.readdirSync('src', { recursive: true }) as string[]).map(String).filter((f) => f.endsWith('.ts')).filter((f) => !allowed(f));

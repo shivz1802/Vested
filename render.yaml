@@ -26,3 +26,4 @@ services:
       - { key: EMAIL_FROM, sync: false }           # optional: verified sender, e.g. "Vested <login@yourdomain.com>"
       - { key: GITHUB_WEBHOOK_SECRET, sync: false } # optional: secret of the repo webhook -> PUBLIC_URL/api/github/webhook (deployment + deployment_status)
       - { key: GITHUB_TOKEN, sync: false }          # optional: read-only token for daily deployment reconciliation + evidence (Deployments, Contents)
+      - { key: SLACK_WEBHOOK_URL, sync: false }     # optional: default Slack incoming webhook (https://hooks.slack.com/services/...)

@@ -1,4 +1,5 @@
 import type { Db, Queryable } from '../db/db.js';
+import { emit } from '../notify/notifier.js';
 import { HttpError, Principal, SYSTEM, audit, effectiveTerms, newId, sha256 } from './common.js';
 import { changeLiveThroughout, type DeploymentEvent } from '../domain/health.js';
 import { syncIncidentPauses, transition } from './accrual.js';
@@ -45,7 +46,11 @@ export async function createIncident(db: Db, p: Principal | null, input: Inciden
     for (const c of commits) await addEvidence(q, id, 'commit', c.sha, { sha: c.sha, message: c.message, author: c.author, committed_at: new Date(c.committed_at).toISOString() });
     for (const e of input.evidence ?? []) await addEvidence(q, id, e.kind, e.ref_key, e.payload);
     await audit(q, actor, 'INCIDENT_OPENED', 'incident', id, null, { ref: input.ref, severity: input.severity, service: input.service, affected_agreements: affected });
-    for (const agId of affected) { await syncIncidentPauses(q, agId, actor, input.detectedAt); await audit(q, actor, 'INCIDENT_LINKED', 'incident', id, agId, {}); }
+    for (const agId of affected) {
+      await syncIncidentPauses(q, agId, actor, input.detectedAt); await audit(q, actor, 'INCIDENT_LINKED', 'incident', id, agId, {});
+      await emit(q, 'INCIDENT_OPENED', { key: `incident_opened:${id}:${agId}`, agreementId: agId, incidentId: id, message: `${input.ref} opened (${input.severity}, ${input.service}).` });
+      await emit(q, 'CHANGE_PAUSED', { key: `change_paused:${id}:${agId}`, agreementId: agId, incidentId: id, message: `Accrual for this change is paused while ${input.ref} is open.` });
+    }
     return { id, affected_agreements: affected };
   });
 }
@@ -83,6 +88,11 @@ export async function resolveIncident(db: Db, incidentId: string, args: { resolv
         const ag = (await q.query<any>('SELECT * FROM agreements WHERE id=$1', [l.agreement_id])).rows[0];
         await reevaluateReview(q, ag, resolvedInc, args.actor);
       }
+    }
+    for (const l of links) {
+      await emit(q, 'FIX_DEPLOYED', { key: `fix_deployed:${inc.id}:${l.agreement_id}`, agreementId: l.agreement_id, incidentId: inc.id, message: `${inc.ref}: fix deployed and verified; the incident is resolved.` });
+      const st = (await q.query<any>('SELECT review_status FROM incident_agreements WHERE incident_id=$1 AND agreement_id=$2', [inc.id, l.agreement_id])).rows[0]?.review_status;
+      if (!['CONFIRMED_COVERED_DEFECT', 'NOT_COVERED', 'UNRESOLVED'].includes(st)) await emit(q, 'VOTE_NEEDED', { key: `vote_needed:${inc.id}:${l.agreement_id}`, agreementId: l.agreement_id, incidentId: inc.id, message: `${inc.ref}: designated reviewers can now decide whether this was a covered defect.` });
     }
     return { id: inc.id };
   });
