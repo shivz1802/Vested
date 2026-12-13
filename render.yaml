@@ -1,0 +1,14 @@
+# Render blueprint (not deployed from this repo by the build agent: needs your Render account + secrets).
+services:
+  - type: web
+    name: vested
+    runtime: docker
+    healthCheckPath: /api/health
+    envVars:
+      - { key: DEMO_MODE, value: "true" }
+      - { key: PUBLIC_URL, sync: false }          # https://<your-service>.onrender.com
+      - { key: SESSION_SECRET, generateValue: true }
+      - { key: DATABASE_URL, sync: false }        # Postgres connection string (Render/Neon)
+      - { key: STRIPE_SECRET_KEY, sync: false }   # sk_test_... ONLY
+      - { key: STRIPE_WEBHOOK_SECRET, sync: false }
+      - { key: ANTHROPIC_API_KEY, sync: false }
