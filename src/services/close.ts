@@ -2,10 +2,12 @@ import type { Db } from '../db/db.js';
 import { HttpError, Principal, audit, getAgreementFor, partyOf } from './common.js';
 import type { StripeGateway } from '../stripe/gateway.js';
 import { processOutbox, reconcile } from './billing.js';
-import { agreementNow } from './reviews.js';
+import { agreementNow, escalateStaleReviews } from './reviews.js';
 
 /** R11: window over, nothing undecided, nothing unsent, Stripe's count == our ledger. */
 export async function closeStatus(db: Db, stripe: StripeGateway, p: Principal, agreementId: string) {
+  await getAgreementFor(db, p, agreementId); // tenant check before any write
+  await escalateStaleReviews(db, agreementId);
   const a = await getAgreementFor(db, p, agreementId);
   const days = (await db.query<any>(`SELECT state, count(*)::int n FROM contract_days WHERE agreement_id=$1 GROUP BY state`, [a.id])).rows;
   const n = (...s: string[]) => days.filter((d: any) => s.includes(d.state)).reduce((t: number, d: any) => t + d.n, 0);

@@ -9,7 +9,7 @@ import { createAgreement, amendAgreement, acceptAgreement } from '../services/ag
 import { closeAndCharge, closeStatus, voteUnknownDay } from '../services/close.js';
 import { startCheckout, startPaymentRecovery, invoicePreview, reconcile, processOutbox } from '../services/billing.js';
 import { handleWebhook } from '../services/webhooks.js';
-import { submitReview, agreementNow } from '../services/reviews.js';
+import { submitReview, agreementNow, escalateStaleReviews } from '../services/reviews.js';
 import { agreementTotals, runAccrual } from '../services/accrual.js';
 import { investigate } from '../ai/investigator.js';
 import type { Llm } from '../ai/llm.js';
@@ -158,7 +158,9 @@ export function createApp(deps: Deps) {
     return { inc, links, ags };
   }
   app.get('/api/incidents/:id', wrap(async (req) => {
-    const p = need(req); const { inc, links, ags } = await visibleIncident(p, param(req, 'id'));
+    const p = need(req); let { inc, links, ags } = await visibleIncident(p, param(req, 'id'));
+    let swept = 0; for (const l of links) swept += (await escalateStaleReviews(db, l.agreement_id)) as number;
+    if (swept) ({ inc, links, ags } = await visibleIncident(p, param(req, 'id')));
     const evidence = (await db.query<any>('SELECT kind, ref_key, payload FROM incident_evidence WHERE incident_id=$1 ORDER BY kind, ref_key', [inc.id])).rows;
     const investigations = (await db.query<any>('SELECT id,status,model,report,validation,error,created_at FROM ai_investigations WHERE incident_id=$1 ORDER BY created_at DESC', [inc.id])).rows;
     const decisions = (await db.query<any>('SELECT d.agreement_id, d.outcome, d.note, d.created_at, u.name, u.id user_id FROM review_decisions d JOIN users u ON u.id=d.reviewer_user_id WHERE d.incident_id=$1 ORDER BY d.created_at', [inc.id])).rows;

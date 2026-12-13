@@ -63,7 +63,8 @@ Each **Start demo** creates an isolated visitor space (its own orgs, people, rep
 | Real browser Checkout entry of the test card + live `invoice.paid` webhook to the public URL | 🟡 not yet verified end to end |
 | Production monitoring, CI, deployment events, repository | 🟡 **fixtures** (seeded repo `northstar-billing`, labelled simulated telemetry) |
 | Auth | 🟡 demo personas only (switching is a demo interaction, not authentication) |
-| Separate named backup reviewer; auto-escalation of coverage votes after a deadline | ❌ not built (UNKNOWN days do escalate) |
+| 7-day escalation of coverage votes: one tech lead voted, the other silent for 7 days after the incident is resolved -> the single vote stands (a genuine disagreement is never escalated) | ✅ tested |
+| Separate named backup reviewer | ❌ not built |
 | Load / race test and XSS scan against the deployed build | ❌ not done (XSS escaping and tenant isolation are covered by tests) |
 | Multi-agency Stripe onboarding / Connect / escrow / payouts | ❌ deliberately not built |
 | Multi-currency billing (USD / EUR / GBP) | ✅ implemented: currency fixed in the signed terms, matching Stripe price, fail-closed on any currency mismatch; tested against FakeStripe and live on the sandbox (EUR subscription + meter event → EUR invoice preview) |

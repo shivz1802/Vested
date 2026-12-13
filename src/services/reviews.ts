@@ -1,6 +1,6 @@
 import type { Db, Queryable } from '../db/db.js';
 import { HttpError, Principal, audit, effectiveTerms, getAgreementFor, newId } from './common.js';
-import { resolveReview, designatedIds, type Outcome, type Decision } from '../domain/adjudication.js';
+import { resolveReview, designatedIds, ESCALATION_DAYS, type Outcome, type Decision } from '../domain/adjudication.js';
 import { finalizeAccrual, transition } from './accrual.js';
 import { overlaps } from '../domain/pricing.js';
 
@@ -33,8 +33,9 @@ export async function reevaluateReview(q: Queryable, a: any, inc: any, actor: st
   const { terms } = await effectiveTerms(q, a.id);
   const decisions = (await q.query<Decision>('SELECT reviewer_user_id, outcome FROM review_decisions WHERE incident_id=$1 AND agreement_id=$2', [inc.id, a.id])).rows;
   const act = await q.query<any>(`SELECT user_id FROM memberships WHERE user_id = ANY($1::text[]) AND revoked_at IS NULL AND role IN ('tech_lead','reviewer')`, [designatedIds(terms.reviewers)]);
-  const res = resolveReview(terms.reviewers, decisions, new Set(act.rows.map((r: any) => r.user_id)));
   const now = agreementNow(a);
+  const escalated = !!inc.resolved_at && now.getTime() >= new Date(inc.resolved_at).getTime() + ESCALATION_DAYS * 86400_000;
+  const res = resolveReview(terms.reviewers, decisions, new Set(act.rows.map((r: any) => r.user_id)), { escalated });
   const days = (await q.query<any>(`SELECT * FROM contract_days WHERE agreement_id=$1 ORDER BY day_index`, [a.id])).rows
     .filter((d: any) => overlaps(new Date(d.window_start), new Date(d.window_end), new Date(inc.started_at), new Date(inc.resolved_at)));
   if (res.status === 'PENDING' || res.status === 'UNRESOLVED') {
@@ -55,6 +56,25 @@ export async function reevaluateReview(q: Queryable, a: any, inc: any, actor: st
   }
   await audit(q, actor, 'REVIEW_RESOLVED', 'incident', inc.id, a.id, { ...res });
   return res;
+}
+
+/**
+ * Time-based escalation has no event of its own, so it is evaluated lazily whenever the agreement/incident is read or closed:
+ * any resolved incident still PENDING_REVIEW is re-evaluated (and settles if the 7-day deadline has passed with one signature).
+ */
+export async function escalateStaleReviews(db: Db, agreementId: string) {
+  const stale = (await db.query<any>(`SELECT ia.incident_id FROM incident_agreements ia JOIN incidents i ON i.id=ia.incident_id WHERE ia.agreement_id=$1 AND ia.review_status='PENDING_REVIEW' AND i.status='RESOLVED'`, [agreementId])).rows;
+  if (!stale.length) return 0;
+  return db.tx(async (q) => {
+    const a = (await q.query<any>('SELECT * FROM agreements WHERE id=$1 FOR UPDATE', [agreementId])).rows[0];
+    let settled = 0;
+    for (const r of stale) {
+      const inc = (await q.query<any>('SELECT * FROM incidents WHERE id=$1', [r.incident_id])).rows[0];
+      const res = await reevaluateReview(q, a, inc, 'system:escalation');
+      if (res.status !== 'PENDING' && res.status !== 'UNRESOLVED') settled++;
+    }
+    return settled;
+  });
 }
 
 /** Already-sent/invoiced day later found defective: append a CREDIT ledger entry + outbox correction. History is never rewritten. */

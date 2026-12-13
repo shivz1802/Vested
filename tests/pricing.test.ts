@@ -70,6 +70,18 @@ describe('D. adjudication quorum (pure)', () => {
   it('one approval never satisfies two-person quorum', () => expect(resolveReview(dual, [{ reviewer_user_id: 'a', outcome: 'CONFIRMED_COVERED_DEFECT' }], act).status).toBe('PENDING'));
   it('both agree => outcome', () => expect(resolveReview(dual, [{ reviewer_user_id: 'a', outcome: 'CONFIRMED_COVERED_DEFECT' }, { reviewer_user_id: 'b', outcome: 'CONFIRMED_COVERED_DEFECT' }], act).status).toBe('CONFIRMED_COVERED_DEFECT'));
   it('disagreement => UNRESOLVED (stays pending)', () => expect(resolveReview(dual, [{ reviewer_user_id: 'a', outcome: 'CONFIRMED_COVERED_DEFECT' }, { reviewer_user_id: 'b', outcome: 'NOT_COVERED' }], act).status).toBe('UNRESOLVED'));
+  it('escalation: one lead signed, the other silent past the deadline => the single decision stands', () => {
+    const r = resolveReview(dual, [{ reviewer_user_id: 'a', outcome: 'CONFIRMED_COVERED_DEFECT' }], act, { escalated: true });
+    expect(r.status).toBe('CONFIRMED_COVERED_DEFECT'); expect(r.valid_signatures).toBe(1); expect(r.reason).toMatch(/escalated/);
+  });
+  it('escalation never applies to a real disagreement, nor to zero signatures, nor before the deadline', () => {
+    expect(resolveReview(dual, [{ reviewer_user_id: 'a', outcome: 'CONFIRMED_COVERED_DEFECT' }, { reviewer_user_id: 'b', outcome: 'NOT_COVERED' }], act, { escalated: true }).status).toBe('UNRESOLVED');
+    expect(resolveReview(dual, [], act, { escalated: true }).status).toBe('PENDING');
+    expect(resolveReview(dual, [{ reviewer_user_id: 'a', outcome: 'NOT_COVERED' }], act, { escalated: false }).status).toBe('PENDING');
+  });
+  it('escalation ignores a signature from a removed lead', () => {
+    expect(resolveReview(dual, [{ reviewer_user_id: 'a', outcome: 'NOT_COVERED' }], new Set(['b']), { escalated: true }).status).toBe('PENDING');
+  });
   it('removed reviewer signature does not count', () => expect(resolveReview(dual, [{ reviewer_user_id: 'a', outcome: 'NOT_COVERED' }, { reviewer_user_id: 'b', outcome: 'NOT_COVERED' }], new Set(['a'])).status).toBe('PENDING'));
   it('non-designated signer is ignored', () => expect(resolveReview(dual, [{ reviewer_user_id: 'n', outcome: 'NOT_COVERED' }, { reviewer_user_id: 'a', outcome: 'NOT_COVERED' }], act).status).toBe('PENDING'));
   it('named reviewer decides alone; unavailable => pending', () => {
