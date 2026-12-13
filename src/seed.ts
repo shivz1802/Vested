@@ -51,6 +51,9 @@ export const DEMO_TERMS = () => ({
 });
 
 /** V2 "Start demo": a fully isolated tenant set (agency, client, 4 users, repo, accepted agreement) per visitor. */
+/** True for a person created by seedVisit (one isolated "Start demo" space), as opposed to the global seeded personas. */
+export const isVisitorUser = (userId: string) => /^u_(ada|grace|priya|marcus)_[0-9a-f]{8}$/.test(userId);
+
 export async function seedVisit(db: Db, sfx: string) {
   const ids = { agency: `org_a_${sfx}`, client: `org_c_${sfx}`, repo: `repo_${sfx}`, ada: `u_ada_${sfx}`, grace: `u_grace_${sfx}`, priya: `u_priya_${sfx}`, marcus: `u_marcus_${sfx}` };
   await db.query(`INSERT INTO organizations(id,name,kind,country) VALUES ($1,'Kiln Labs (fictional agency)','agency','IN'),($2,'Harbor & Pine (fictional client)','client','US')`, [ids.agency, ids.client]);

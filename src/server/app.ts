@@ -15,7 +15,7 @@ import { investigate } from '../ai/investigator.js';
 import type { Llm } from '../ai/llm.js';
 import { StripeApiError, type StripeGateway } from '../stripe/gateway.js';
 import { demoAdvance, demoDeploy, demoFixDeployed } from '../services/demo.js';
-import { seedBase, seedVisit, PERSONAS, DEMO_TERMS } from '../seed.js';
+import { seedBase, seedVisit, isVisitorUser, PERSONAS, DEMO_TERMS } from '../seed.js';
 import { designatedIds } from '../domain/adjudication.js';
 import { redactDeep } from '../ai/redact.js';
 import { CURRENCIES } from '../domain/pricing.js';
@@ -88,7 +88,7 @@ export function createApp(deps: Deps) {
     return { ok: true };
   }));
   app.post('/api/auth/logout', (_req, res) => { res.setHeader('Set-Cookie', 'vs=; HttpOnly; Path=/; Max-Age=0'); res.json({ ok: true }); });
-  app.get('/api/me', wrap(async (req) => { const p = need(req); const orgs = (await db.query<any>('SELECT id,name,kind FROM organizations WHERE id = ANY($1::text[])', [p.memberships.map((m) => m.org_id)])).rows; return { user: { id: p.userId, name: p.name, email: p.email }, memberships: p.memberships, orgs }; }));
+  app.get('/api/me', wrap(async (req) => { const p = need(req); const orgs = (await db.query<any>('SELECT id,name,kind FROM organizations WHERE id = ANY($1::text[])', [p.memberships.map((m) => m.org_id)])).rows; return { user: { id: p.userId, name: p.name, email: p.email }, memberships: p.memberships, orgs, demo_visitor: config.demoMode && isVisitorUser(p.userId) }; }));
 
   // ---------- directory (for agreement creation; agency admins only) ----------
   app.get('/api/directory', wrap(async (req) => {

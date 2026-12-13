@@ -40,7 +40,10 @@ function shell(...content) {
   return h('div', null,
     h('header', { class: 'top' }, h('a', { class: 'logo', href: '#/' }, svg('M8 10l8 14 8-14'), 'Vested'), nav, h('div', { class: 'sp' }),
       CFG.demo_mode && h('span', { class: 'chip demo' }, 'DEMO MODE · STRIPE SANDBOX'),
-      ME ? h('div', { class: 'who' }, h('div', null, ME.user.name), h('a', { href: '#/login', onclick: async () => { await api('POST', '/api/auth/logout'); ME = null; } }, 'Switch user')) : h('a', { class: 'btn sm', href: '#/login' }, 'Open the demo')),
+      ME ? h('div', { class: 'who' }, h('div', null, ME.user.name), ME.demo_visitor
+        // A demo visitor's people exist only inside their own demo: switching to the global personas would lose the agreement.
+        ? h('a', { href: '#/', title: 'To act as Ada, Priya, Grace or Marcus use "Viewing as" on the agreement or incident page', onclick: async (e) => { if (!confirm('Leave this demo? You will lose access to this agreement. To act as Grace or Marcus, use "Viewing as" on the agreement or incident page instead.')) { e.preventDefault(); return; } await api('POST', '/api/auth/logout'); ME = null; } }, 'Leave demo')
+        : h('a', { href: '#/login', onclick: async () => { await api('POST', '/api/auth/logout'); ME = null; } }, 'Switch user')) : h('a', { class: 'btn sm', href: '#/login' }, 'Open the demo')),
     h('main', null, ...content));
 }
 const mount = (...c) => { $app.replaceChildren(shell(...c)); window.scrollTo(0, 0); };
@@ -193,9 +196,7 @@ function actions(d, id) {
     if (rec) el.push(h('span', { class: 'small mut' }, rec.stripe_reported_cents === rec.ledger_net_cents && rec.unsent_items === 0 ? 'Stripe count matches ✓' : `Waiting for Stripe to count… (ledger ${usd(rec.ledger_net_cents)}, Stripe ${rec.stripe_reported_cents === null ? '?' : usd(rec.stripe_reported_cents)})`));
   }
   if (a.demo_mode) {
-    const sel = h('select', { onchange: async (e) => { try { await api('POST', `/api/demo/${id}/view-as`, { user_id: e.target.value }); ME = await api('GET', '/api/me'); route(); } catch (x) { toast(x.message, true); } } });
-    api('GET', `/api/demo/${id}/people`).then((ppl) => ppl.forEach((x) => sel.append(h('option', { value: x.id, selected: x.id === d.my_user_id }, x.name)))).catch(() => {});
-    el.push(h('label', { class: 'small' }, 'Viewing as: ', sel));
+    el.push(viewAs(id, d.my_user_id));
   }
   if (a.demo_mode) {
     const demo = [];
@@ -211,6 +212,13 @@ function actions(d, id) {
     if (demo.length) el.push(h('div', { class: 'demobar' }, h('span', { class: 'chip demo' }, 'DEMO CONTROLS · monitoring & repo data are SIMULATED'), ...demo));
   }
   return el.length ? h('div', { class: 'row', style: 'margin:16px 0' }, ...el) : null;
+}
+
+/** Demo persona switcher scoped to ONE demo agreement (its own Ada/Priya/Grace/Marcus). Never leaves the visitor's space. */
+function viewAs(agreementId, myUserId) {
+  const sel = h('select', { onchange: async (e) => { try { await api('POST', `/api/demo/${agreementId}/view-as`, { user_id: e.target.value }); ME = await api('GET', '/api/me'); route(); } catch (x) { toast(x.message, true); } } });
+  api('GET', `/api/demo/${agreementId}/people`).then((ppl) => ppl.forEach((x) => sel.append(h('option', { value: x.id, selected: x.id === myUserId }, x.name)))).catch(() => {});
+  return h('label', { class: 'small' }, 'Viewing as: ', sel);
 }
 
 function termsTab(d) {
@@ -258,7 +266,8 @@ async function incidentPage(id) {
   const showSrc = async (sha, path, a, b) => { try { const s = await api('GET', `/api/incidents/${id}/source?sha=${sha}&path=${encodeURIComponent(path)}`); srcBox.replaceChildren(h('div', { class: 'small mut', style: 'margin:8px 0' }, `${path} @ ${short(sha)} (lines ${a}–${b} highlighted)`), h('div', { class: 'src' }, s.lines.map((l, i) => h('div', { class: i + 1 >= a && i + 1 <= b ? 'hl' : '' }, h('b', null, i + 1), l)))); } catch (e) { toast(e.message, true); } };
   const deployments = d.evidence.filter((e) => e.kind === 'deployment').sort((x, y) => x.payload.deployed_at.localeCompare(y.payload.deployed_at));
   const logs = d.evidence.filter((e) => e.kind === 'log'), tests = d.evidence.filter((e) => e.kind === 'test'), mets = d.evidence.filter((e) => e.kind === 'metric');
-  mount(h('a', { href: '#/dashboard' }, '← Agreements'),
+  const demoAg = ME?.demo_visitor && d.agreements[0]?.agreement_id; // reviewers vote here, so the switcher must be here too
+  mount(h('div', { class: 'row', style: 'justify-content:space-between' }, h('a', { href: demoAg ? `#/agreements/${demoAg}` : '#/dashboard' }, demoAg ? '← Back to the agreement' : '← Agreements'), demoAg && viewAs(demoAg, ME.user.id)),
     h('div', { class: 'row', style: 'justify-content:space-between;margin:8px 0' }, h('div', null, h('h1', { style: 'margin:0' }, `${inc.ref}: ${inc.title}`), h('div', { class: 'small mut' }, `${inc.severity} · service ${inc.service} · started ${dt(inc.started_at)} · detected ${dt(inc.detected_at)} · ${inc.status === 'RESOLVED' ? 'resolved ' + dt(inc.resolved_at) + ' (remediation verified)' : 'OPEN'}`)), chip(inc.status, inc.status === 'OPEN' ? 'bad' : 'ok')),
     h('div', { class: 'card' }, h('div', { class: 'row', style: 'justify-content:space-between' }, h('h2', { style: 'margin:0' }, 'AI investigation'),
       d.can_investigate && h('button', { class: 'btn', onclick: act(() => api('POST', `/api/incidents/${id}/investigate`), 'Investigation finished') }, inv ? 'Re-run investigation' : 'Run AI investigation')),
