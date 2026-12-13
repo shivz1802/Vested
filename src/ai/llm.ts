@@ -30,17 +30,21 @@ export class OpenAiCompatLlm implements Llm {
   model: string;
   constructor(private apiKey = config.llmApiKey, private baseUrl = config.llmBaseUrl, model = config.llmModel) { this.model = model; }
   async investigate(system: string, user: string): Promise<unknown> {
-    const res = await fetch(this.baseUrl.replace(/\/$/, '') + '/chat/completions', {
-      method: 'POST', signal: AbortSignal.timeout(90_000),
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${this.apiKey}` },
-      body: JSON.stringify({
-        model: this.model, temperature: 0,
-        messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
-        tools: [{ type: 'function', function: { name: 'submit_investigation_report', description: 'Submit the structured incident investigation report.', parameters: simplify(REPORT_JSON_SCHEMA) } }],
-        tool_choice: 'required',
-      }),
+    const url = this.baseUrl.replace(/\/$/, '') + '/chat/completions';
+    const body = JSON.stringify({
+      model: this.model, temperature: 0,
+      messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
+      tools: [{ type: 'function', function: { name: 'submit_investigation_report', description: 'Submit the structured incident investigation report.', parameters: simplify(REPORT_JSON_SCHEMA) } }],
+      tool_choice: 'required',
     });
-    const text = await res.text();
+    // Retry transient provider overload (429/503) with backoff so a demo does not die on one blip.
+    let res!: Response, text = '';
+    for (let attempt = 0; attempt < 4; attempt++) {
+      res = await fetch(url, { method: 'POST', signal: AbortSignal.timeout(60_000), headers: { 'content-type': 'application/json', authorization: `Bearer ${this.apiKey}` }, body });
+      text = await res.text();
+      if (res.ok || ![429, 500, 503].includes(res.status)) break;
+      await new Promise((r) => setTimeout(r, 1500 * 2 ** attempt));
+    }
     if (!res.ok) throw new Error(`LLM provider error ${res.status}: ${text.slice(0, 300)}`);
     const msg = JSON.parse(text).choices?.[0]?.message;
     const args = msg?.tool_calls?.[0]?.function?.arguments;
