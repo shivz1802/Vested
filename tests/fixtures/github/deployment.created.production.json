@@ -1,0 +1,38 @@
+{
+  "action": "created",
+  "deployment": {
+    "url": "https://api.github.com/repos/kiln-labs/harbor-pine-checkout/deployments/1834291",
+    "id": 1834291,
+    "node_id": "DE_kwDOLxYzAc4AG_7z",
+    "task": "deploy",
+    "original_environment": "production",
+    "environment": "production",
+    "description": null,
+    "created_at": "__DEPLOYED_AT__",
+    "updated_at": "__DEPLOYED_AT__",
+    "statuses_url": "https://api.github.com/repos/kiln-labs/harbor-pine-checkout/deployments/1834291/statuses",
+    "repository_url": "https://api.github.com/repos/kiln-labs/harbor-pine-checkout",
+    "creator": {
+      "login": "github-actions[bot]",
+      "id": 41898282,
+      "type": "Bot"
+    },
+    "sha": "__SHA__",
+    "ref": "main",
+    "payload": {},
+    "transient_environment": false,
+    "production_environment": true
+  },
+  "repository": {
+    "id": 771234567,
+    "name": "harbor-pine-checkout",
+    "full_name": "kiln-labs/harbor-pine-checkout",
+    "private": true,
+    "default_branch": "main"
+  },
+  "sender": {
+    "login": "github-actions[bot]",
+    "id": 41898282,
+    "type": "Bot"
+  }
+}

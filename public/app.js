@@ -133,6 +133,14 @@ function login() {
     h('p', { class: 'small mut' }, 'Suggested order: Ada (agency) proposes and accepts → Priya (client) accepts and authorizes payment in Stripe Checkout → deploy and advance the simulated clock → Grace + Marcus adjudicate the incident.'));
 }
 
+function connectRepo() {
+  const name = h('input', { placeholder: 'owner/repository', 'aria-label': 'GitHub repository' });
+  const btn = h('button', { class: 'btn' }, 'Connect repository');
+  btn.onclick = async () => { if (btn.disabled) return; setBusy(btn, true); try { await api('POST', '/api/repositories', { full_name: name.value.trim() }); toast('Repository connected'); await route(); } catch (e) { toast(e.message, true); setBusy(btn, false); } };
+  return h('div', { class: 'card', style: 'max-width:640px' }, h('h3', null, 'Connect a GitHub repository'),
+    h('p', { class: 'small mut' }, 'Production deployments of the accepted commit then arrive through the GitHub webhook and start the agreement. Code is read only as AI evidence, redacted.'), name, h('div', { class: 'row', style: 'margin-top:8px' }, btn));
+}
+
 // ---------- dashboard ----------
 async function dashboard() {
   const list_ = await api('GET', '/api/agreements');
@@ -157,6 +165,7 @@ async function dashboard() {
 async function newAgreement() {
   const dir = await api('GET', '/api/directory');
   const T = dir.demo_terms; const repo = dir.repositories[0];
+  if (!repo) return mount(h('h1', null, 'New reliability agreement'), connectRepo());
   const f = {};
   const inp = (id, label, val, type = 'text') => { f[id] = h('input', { type, value: val ?? '' }); return h('div', null, h('label', null, label), f[id]); };
   const parseCents = (s) => { const m = /^\s*(\d{1,7})(?:\.(\d{1,2}))?\s*$/.exec(s); return m ? Number(m[1]) * 100 + Number((m[2] || '0').padEnd(2, '0')) : null; };
@@ -175,7 +184,9 @@ async function newAgreement() {
   const namedBox = h('div', { style: 'display:none' }, h('label', null, 'Independent reviewer'), nr, h('label', null, 'Backup independent reviewer'), nb);
   mode.onchange = () => { dualBox.style.display = mode.value === 'DUAL_TECH_LEADS' ? '' : 'none'; namedBox.style.display = mode.value === 'NAMED_REVIEWER' ? '' : 'none'; };
   const hc = T?.health_criteria || {};
-  const commit = h('select', null, (repo.commits || []).map((c) => h('option', { value: c.sha, selected: T && c.sha === T.accepted_commit_sha }, `${short(c.sha)} · ${c.message.split('\n')[0]}`)));
+  // Fixture repositories list their commits; a GitHub repository takes the full 40-character SHA (fetched from GitHub on create).
+  const commit = (repo.commits || []).length ? h('select', null, repo.commits.map((c) => h('option', { value: c.sha, selected: T && c.sha === T.accepted_commit_sha }, `${short(c.sha)} · ${c.message.split('\n')[0]}`)))
+    : h('input', { placeholder: '40-character commit SHA', pattern: '[0-9a-f]{40}', class: 'mono' });
   const excl = h('textarea', null, (T?.exclusions || []).join('\n')); const def = h('textarea', null, T?.covered_defect_definition || '');
   const submit = h('button', { class: 'btn', onclick: act(async () => {
     const cents = parseCents(f.fee.value); if (!cents) { f.fee.focus(); throw new Error('Enter a valid maximum fee, e.g. 3000.00'); }
@@ -188,7 +199,7 @@ async function newAgreement() {
   mount(h('h1', null, 'New reliability agreement'), h('p', { class: 'mut' }, 'One agreement per production change. Terms become immutable once accepted; changes need a versioned amendment and fresh acceptance.'),
     h('div', { class: 'grid g2' },
       h('div', { class: 'card' }, h('h3', null, 'Change & client'), h('label', null, 'Client'), clientSel,
-        h('label', null, 'Repository'), h('input', { value: `${repo.name} (connected fixture repository)`, disabled: true }), inp('pr', 'Change / PR', T?.pr_ref), inp('title', 'Title', T?.title), inp('branch', 'Target branch', T?.target_branch || 'main'),
+        h('label', null, 'Repository'), h('input', { value: repo.github_full_name ? `${repo.github_full_name} (GitHub)` : `${repo.name} (connected fixture repository)`, disabled: true }), inp('pr', 'Change / PR', T?.pr_ref), inp('title', 'Title', T?.title), inp('branch', 'Target branch', T?.target_branch || 'main'),
         h('label', null, 'Accepted commit'), commit, inp('dep', 'Production deployment identifier', T?.production_deployment_ref)),
       h('div', { class: 'card' }, h('h3', null, 'Fee'), h('label', null, 'Billing currency (fixed once payment is authorized)'), cur, inp('fee', 'Maximum contractual fee', T ? (T.max_fee_cents / 100).toFixed(2) : ''), preview, h('p', { class: 'small mut' }, 'USD, EUR or GBP · the client is charged in this currency by Stripe · 30 consecutive 24-hour UTC periods from the production deployment · integer minor units (cents/pence).'),
         h('h3', { style: 'margin-top:20px' }, 'Health criteria'), inp('svc', 'Monitored services (comma-separated)', (hc.services || ['billing-api']).join(', ')), inp('err', 'Max error rate (%)', ((hc.max_error_rate ?? 0.02) * 100).toString(), 'number'), inp('p95', 'Max p95 latency (ms)', hc.max_p95_ms ?? 800, 'number'), inp('minobs', 'Min valid observations per day', hc.min_observations_per_day ?? 2, 'number'), inp('grace', 'Telemetry / incident-reporting grace (hours)', hc.grace_hours ?? 6, 'number'))),

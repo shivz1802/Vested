@@ -15,6 +15,8 @@ export const config = {
   llmApiKey: process.env.LLM_API_KEY || '',
   llmBaseUrl: process.env.LLM_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta/openai',
   llmModel: process.env.LLM_MODEL || 'gemini-2.5-flash',
+  // Optional GitHub deploy signal. Missing secret => /api/github/webhook answers 503; missing token => no reconciliation / evidence fetch.
+  githubWebhookSecret: process.env.GITHUB_WEBHOOK_SECRET || '',
   meterEventName: 'vested_earned_cents',
 };
 export function assertSafeProductionConfig() {

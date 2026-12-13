@@ -121,7 +121,9 @@ export async function tryActivate(q: Queryable, agreementId: string): Promise<bo
   }
   const gate = new Date(Math.max(new Date(acc.t).getTime(), new Date(a.payment_authorized_at).getTime()));
   const d = (await q.query<any>(
-    `SELECT * FROM deployments WHERE repo_id=$1 AND change_id=$2 AND environment='production' AND kind='initial' AND commit_sha=$3 AND external_ref=$4 AND deployed_at >= $5 ORDER BY deployed_at LIMIT 1`,
+    // Fixture deployments must carry the deployment id named in the terms. A verified GitHub production deployment is matched
+    // on the accepted commit instead (GitHub assigns its id only at deploy time); the commit check above applies to both.
+    `SELECT * FROM deployments WHERE repo_id=$1 AND change_id=$2 AND environment='production' AND kind='initial' AND commit_sha=$3 AND (external_ref=$4 OR source='github') AND deployed_at >= $5 ORDER BY deployed_at LIMIT 1`,
     [a.repo_id, a.change_id, terms.accepted_commit_sha, terms.production_deployment_ref, gate])).rows[0];
   if (!d) return false;
   const deployedAt = new Date(d.deployed_at);
@@ -134,12 +136,12 @@ export async function tryActivate(q: Queryable, agreementId: string): Promise<bo
 }
 
 /** Record a production deployment event (from CI/CD fixture in the MVP). Mismatched commits never activate an agreement. */
-export async function recordDeployment(db: Db, input: { repoId: string; changeId: string | null; kind: 'initial' | 'remediation' | 'rollback' | 'unrelated'; commitSha: string; deployedAt: Date; externalRef: string; environment?: string; actor: string }) {
+export async function recordDeployment(db: Db, input: { repoId: string; changeId: string | null; kind: 'initial' | 'remediation' | 'rollback' | 'unrelated'; commitSha: string; deployedAt: Date; externalRef: string; environment?: string; source?: 'fixture' | 'github'; actor: string }) {
   return db.tx(async (q) => {
     const c = await q.query('SELECT 1 FROM repo_commits WHERE repo_id=$1 AND sha=$2', [input.repoId, input.commitSha]);
     if (!c.rows[0]) throw new HttpError(422, 'deployment commit does not exist in repository');
     const id = newId('dep');
-    const ins = await q.query('INSERT INTO deployments(id,repo_id,change_id,environment,kind,commit_sha,deployed_at,external_ref) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (repo_id, external_ref) DO NOTHING RETURNING id', [id, input.repoId, input.changeId, input.environment ?? 'production', input.kind, input.commitSha, input.deployedAt, input.externalRef]);
+    const ins = await q.query('INSERT INTO deployments(id,repo_id,change_id,environment,kind,commit_sha,deployed_at,external_ref,source) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (repo_id, external_ref) DO NOTHING RETURNING id', [id, input.repoId, input.changeId, input.environment ?? 'production', input.kind, input.commitSha, input.deployedAt, input.externalRef, input.source ?? 'fixture']);
     if (!ins.rows[0]) return { id: (await q.query<any>('SELECT id FROM deployments WHERE repo_id=$1 AND external_ref=$2', [input.repoId, input.externalRef])).rows[0].id, duplicate: true };
     let mismatch = false;
     if (input.changeId && input.kind === 'initial') {

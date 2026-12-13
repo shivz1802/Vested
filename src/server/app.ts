@@ -21,9 +21,12 @@ import { redactDeep } from '../ai/redact.js';
 import { CURRENCIES } from '../domain/pricing.js';
 import { sessionCookies, clearCookies, readSession, csrfOk, type Session } from './session.js';
 import type { EmailTransport } from '../notify/email.js';
+import type { GitHub } from '../github/client.js';
+import { FULL_NAME } from '../github/client.js';
+import { handleGithubWebhook, syncCommit } from '../github/deploys.js';
 import { sha256, newId, audit } from '../services/common.js';
 
-export interface Deps { db: Db; stripe: StripeGateway; llm: Llm | null; email?: EmailTransport | null }
+export interface Deps { db: Db; stripe: StripeGateway; llm: Llm | null; email?: EmailTransport | null; github?: GitHub | null }
 declare module 'express-serve-static-core' { interface Request { principal?: Principal; session?: Session } }
 export const MAGIC_LINK_TTL_MS = 15 * 60_000;
 
@@ -58,6 +61,15 @@ export function createApp(deps: Deps) {
       const sigFail = /signature|payload|timestamp|No signatures|missing signature/i.test(String(e?.message));
       res.status(sigFail ? 400 : 500).json({ error: sigFail ? 'invalid signature' : 'processing failed, will retry' });
     }
+  });
+
+  // GitHub deploy signal: RAW body too (the HMAC covers the exact bytes). Off (503) until GITHUB_WEBHOOK_SECRET is set.
+  app.post('/api/github/webhook', limit('ghwh', 600, 60_000), express.raw({ type: '*/*', limit: '1mb' }), async (req, res) => {
+    if (!config.githubWebhookSecret) return res.status(503).json({ error: 'GitHub integration is not configured' });
+    try {
+      const r = await handleGithubWebhook(db, deps.github ?? null, config.githubWebhookSecret, req.body as Buffer, { signature: req.header('x-hub-signature-256'), event: req.header('x-github-event'), delivery: req.header('x-github-delivery') });
+      res.json({ received: true, ...r });
+    } catch (e: any) { res.status(e?.status === 400 ? 400 : 500).json({ error: e?.status === 400 ? String(e.message) : 'processing failed, will retry' }); }
   });
 
   app.use(express.json({ limit: '100kb' }));
@@ -125,7 +137,7 @@ export function createApp(deps: Deps) {
     const p = need(req); const m = p.memberships.find((x) => x.kind === 'agency' && x.role === 'admin'); if (!m) throw new HttpError(403, 'agency admin only');
     return {
       clients: (await db.query<any>(`SELECT id,name,country,payment_health FROM organizations WHERE kind='client'`)).rows,
-      repositories: (await db.query<any>(`SELECT r.id,r.name,r.default_branch,(SELECT json_agg(json_build_object('sha',c.sha,'message',c.message,'committed_at',c.committed_at) ORDER BY c.committed_at) FROM repo_commits c WHERE c.repo_id=r.id) commits FROM repositories r WHERE r.org_id=$1`, [m.org_id])).rows,
+      repositories: (await db.query<any>(`SELECT r.id,r.name,r.default_branch,r.github_full_name,(SELECT json_agg(json_build_object('sha',c.sha,'message',c.message,'committed_at',c.committed_at) ORDER BY c.committed_at) FROM repo_commits c WHERE c.repo_id=r.id) commits FROM repositories r WHERE r.org_id=$1`, [m.org_id])).rows,
       reviewers: (await db.query<any>(`SELECT u.id,u.name,m.role,o.name org,o.kind FROM memberships m JOIN users u ON u.id=m.user_id JOIN organizations o ON o.id=m.org_id WHERE m.revoked_at IS NULL AND m.role IN ('tech_lead','reviewer') AND (o.id=$1 OR o.kind IN ('client','independent'))`, [m.org_id])).rows,
       demo_terms: config.demoMode ? DEMO_TERMS() : null,
     };
@@ -145,7 +157,28 @@ export function createApp(deps: Deps) {
     return out;
   }));
 
-  app.post('/api/agreements', wrap(async (req) => createAgreement(db, need(req), req.body)));
+  app.post('/api/agreements', wrap(async (req) => {
+    const p = need(req);
+    // GitHub-connected repository: fetch the accepted commit from GitHub into the evidence store first (redacted at ingest).
+    const b = z.object({ repository_id: z.string(), accepted_commit_sha: z.string().regex(/^[0-9a-f]{40}$/) }).safeParse(req.body);
+    const agencyOrgs = p.memberships.filter((m) => m.kind === 'agency' && m.role === 'admin').map((m) => m.org_id);
+    if (b.success && deps.github) {
+      const repo = (await db.query<any>('SELECT id, github_full_name FROM repositories WHERE id=$1 AND org_id = ANY($2::text[]) AND github_full_name IS NOT NULL', [b.data.repository_id, agencyOrgs])).rows[0];
+      if (repo) await syncCommit(db, deps.github, repo.id, repo.github_full_name, b.data.accepted_commit_sha, false).catch(() => { throw new HttpError(422, 'accepted commit was not found in the GitHub repository'); });
+    }
+    return createAgreement(db, p, req.body);
+  }));
+  // Connect a GitHub repository (agency admin). Deployments then arrive through /api/github/webhook.
+  app.post('/api/repositories', wrap(async (req) => {
+    const p = need(req); const m = p.memberships.find((x) => x.kind === 'agency' && x.role === 'admin'); if (!m) throw new HttpError(403, 'agency admin only');
+    const { full_name, default_branch } = z.object({ full_name: z.string().regex(FULL_NAME, 'expected owner/name'), default_branch: z.string().min(1).max(100).default('main') }).parse(req.body);
+    const taken = (await db.query<any>('SELECT 1 FROM repositories WHERE lower(github_full_name)=lower($1)', [full_name])).rows[0];
+    if (taken) throw new HttpError(409, 'this GitHub repository is already connected');
+    const id = newId('repo');
+    await db.query('INSERT INTO repositories(id,org_id,name,url,default_branch,github_full_name) VALUES ($1,$2,$3,$4,$5,$6)', [id, m.org_id, full_name, `https://github.com/${full_name}`, default_branch, full_name]);
+    await audit(db, p.userId, 'REPOSITORY_CONNECTED', 'repository', id, null, { full_name });
+    return { id, full_name };
+  }));
   app.post('/api/agreements/:id/amend', wrap(async (req) => amendAgreement(db, need(req), param(req, 'id'), req.body)));
   app.post('/api/agreements/:id/accept', wrap(async (req) => { const { version } = z.object({ version: z.number().int().positive() }).parse(req.body); return acceptAgreement(db, need(req), param(req, 'id'), version); }));
   app.post('/api/agreements/:id/checkout', wrap(async (req) => startCheckout(db, stripe, need(req), param(req, 'id'), { testClock: false })));

@@ -1,0 +1,16 @@
+{
+  "zen": "Keep it logically awesome.",
+  "hook_id": 512345678,
+  "repository": {
+    "id": 771234567,
+    "name": "harbor-pine-checkout",
+    "full_name": "kiln-labs/harbor-pine-checkout",
+    "private": true,
+    "default_branch": "main"
+  },
+  "sender": {
+    "login": "github-actions[bot]",
+    "id": 41898282,
+    "type": "Bot"
+  }
+}
