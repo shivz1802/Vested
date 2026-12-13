@@ -246,7 +246,7 @@ describe('D. human review edge cases', () => {
     expect((await states(id)).slice(9, 12)).toEqual(['UNDER_REVIEW', 'UNDER_REVIEW', 'UNDER_REVIEW']);
   });
   it('named independent reviewer mode: decides alone; unavailable reviewer leaves it pending', async () => {
-    const id = await propose(c, { pr_ref: 'PR-N', reviewers: { mode: 'NAMED_REVIEWER', reviewer_user_id: IDS.ines } });
+    const id = await propose(c, { pr_ref: 'PR-N', reviewers: { mode: 'NAMED_REVIEWER', reviewer_user_id: IDS.ines, backup_reviewer_user_id: IDS.ravi } });
     await authorize(c, id); await demoDeploy(c.db, id); await demoAdvance(c.db, id, 13);
     const inc = await incidentId(c);
     await expect(submitReview(c.db, await P(c, IDS.grace), { incidentId: inc, agreementId: id, outcome: 'NOT_COVERED' })).rejects.toThrow(/not a designated reviewer/);
@@ -254,8 +254,8 @@ describe('D. human review edge cases', () => {
     expect((await states(id)).slice(9, 12)).toEqual(Array(3).fill('EXCLUDED_CONFIRMED_DEFECT'));
   });
   it('reviewer configuration rules: two agency leads are rejected; unknown/ non-independent named reviewer rejected', async () => {
-    await expect(createAgreement(c.db, await P(c, IDS.ada), { ...DEMO_TERMS(), pr_ref: 'X', reviewers: { mode: 'DUAL_TECH_LEADS', tech_lead_user_ids: [IDS.grace, IDS.ada] } })).rejects.toThrow(/technical leads/);
-    await expect(createAgreement(c.db, await P(c, IDS.ada), { ...DEMO_TERMS(), pr_ref: 'Y', reviewers: { mode: 'NAMED_REVIEWER', reviewer_user_id: IDS.grace } })).rejects.toThrow(/independent/);
+    await expect(createAgreement(c.db, await P(c, IDS.ada), { ...DEMO_TERMS(), pr_ref: 'X', reviewers: { mode: 'DUAL_TECH_LEADS', tech_lead_user_ids: [IDS.grace, IDS.ada], backup_user_ids: [IDS.kofi, IDS.lena] } })).rejects.toThrow(/technical leads/);
+    await expect(createAgreement(c.db, await P(c, IDS.ada), { ...DEMO_TERMS(), pr_ref: 'Y', reviewers: { mode: 'NAMED_REVIEWER', reviewer_user_id: IDS.grace, backup_reviewer_user_id: IDS.ravi } })).rejects.toThrow(/independent/);
   });
   it('V2: a vote cast while the incident is open is recorded but changes no day until the fix is deployed', async () => {
     const { id } = await activeAgreement(c); await demoAdvance(c.db, id, 10);

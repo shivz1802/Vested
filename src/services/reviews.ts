@@ -1,6 +1,6 @@
 import type { Db, Queryable } from '../db/db.js';
 import { HttpError, Principal, audit, effectiveTerms, getAgreementFor, newId } from './common.js';
-import { resolveReview, designatedIds, ESCALATION_DAYS, type Outcome, type Decision } from '../domain/adjudication.js';
+import { resolveReview, designatedIds, primaryIds, backupIds, withHandoffs, addUtcBusinessDays, HANDOFF_BUSINESS_DAYS, ESCALATION_DAYS, type Outcome, type Decision, type ReviewerConfig } from '../domain/adjudication.js';
 import { finalizeAccrual, transition } from './accrual.js';
 import { overlaps } from '../domain/pricing.js';
 
@@ -8,6 +8,9 @@ export const agreementNow = (a: { sim_now: Date | null }) => (a.sim_now ? new Da
 
 /** Human adjudication. AI is never an input to this function. */
 export async function submitReview(db: Db, p: Principal, args: { incidentId: string; agreementId: string; outcome: Outcome; note?: string }) {
+  // Settle lazy deadlines (hand-offs, escalation) in their own transaction first, so a hand-off is recorded even when this vote is then refused.
+  // System work only: it reveals nothing and is a no-op for unknown ids; the tenant check follows below.
+  await escalateStaleReviews(db, args.agreementId);
   return db.tx(async (q) => {
     const a = await getAgreementFor(q, p, args.agreementId, { forUpdate: true });        // tenant check
     const link = (await q.query<any>('SELECT * FROM incident_agreements WHERE incident_id=$1 AND agreement_id=$2', [args.incidentId, a.id])).rows[0];
@@ -18,6 +21,13 @@ export async function submitReview(db: Db, p: Principal, args: { incidentId: str
     if (!designatedIds(terms.reviewers).includes(p.userId)) throw new HttpError(403, 'you are not a designated reviewer for this agreement');
     const active = await q.query<any>(`SELECT user_id FROM memberships WHERE user_id = ANY($1::text[]) AND revoked_at IS NULL AND role IN ('tech_lead','reviewer')`, [designatedIds(terms.reviewers)]);
     if (!active.rows.some((r: any) => r.user_id === p.userId)) throw new HttpError(403, 'your reviewer membership is not active');
+    // Seats are settled BEFORE the vote is accepted, so a late primary cannot slip in after the hand-off deadline.
+    const handed = await applyHandoffs(q, a, inc, terms.reviewers, p.userId);
+    const seats = primaryIds(withHandoffs(terms.reviewers, handed));
+    if (!seats.includes(p.userId)) {
+      if (handed.has(p.userId)) throw new HttpError(403, 'the decision for your seat was handed to your backup reviewer after the deadline; you can no longer vote on this incident');
+      throw new HttpError(403, 'you are a backup reviewer: you can decide only after the primary reviewer misses the deadline');
+    }
     const dup = await q.query('SELECT 1 FROM review_decisions WHERE incident_id=$1 AND agreement_id=$2 AND reviewer_user_id=$3', [args.incidentId, a.id, p.userId]);
     if (dup.rows[0]) throw new HttpError(409, 'you have already submitted a decision for this incident');
     await q.query('INSERT INTO review_decisions(id,incident_id,agreement_id,reviewer_user_id,outcome,note) VALUES ($1,$2,$3,$4,$5,$6)', [newId('rev'), args.incidentId, a.id, p.userId, args.outcome, args.note?.slice(0, 2000) ?? null]);
@@ -31,11 +41,12 @@ export async function reevaluateReview(q: Queryable, a: any, inc: any, actor: st
   // V2: leads may vote while the incident is still open; the decision is recorded (append-only) and APPLIED to days once the fix is deployed.
   if (inc.status !== 'RESOLVED') { await audit(q, actor, 'REVIEW_RECORDED_INCIDENT_OPEN', 'incident', inc.id, a.id, {}); return { status: 'PENDING' as const, required: 0, valid_signatures: 0, reason: 'decision recorded; days are settled when the fix is deployed' }; }
   const { terms } = await effectiveTerms(q, a.id);
+  const handed = await applyHandoffs(q, a, inc, terms.reviewers, actor);
   const decisions = (await q.query<Decision>('SELECT reviewer_user_id, outcome FROM review_decisions WHERE incident_id=$1 AND agreement_id=$2', [inc.id, a.id])).rows;
   const act = await q.query<any>(`SELECT user_id FROM memberships WHERE user_id = ANY($1::text[]) AND revoked_at IS NULL AND role IN ('tech_lead','reviewer')`, [designatedIds(terms.reviewers)]);
   const now = agreementNow(a);
   const escalated = !!inc.resolved_at && now.getTime() >= new Date(inc.resolved_at).getTime() + ESCALATION_DAYS * 86400_000;
-  const res = resolveReview(terms.reviewers, decisions, new Set(act.rows.map((r: any) => r.user_id)), { escalated });
+  const res = resolveReview(withHandoffs(terms.reviewers, handed), decisions, new Set(act.rows.map((r: any) => r.user_id)), { escalated });
   const days = (await q.query<any>(`SELECT * FROM contract_days WHERE agreement_id=$1 ORDER BY day_index`, [a.id])).rows
     .filter((d: any) => overlaps(new Date(d.window_start), new Date(d.window_end), new Date(inc.started_at), new Date(inc.resolved_at)));
   if (res.status === 'PENDING' || res.status === 'UNRESOLVED') {
@@ -56,6 +67,38 @@ export async function reevaluateReview(q: Queryable, a: any, inc: any, actor: st
   }
   await audit(q, actor, 'REVIEW_RESOLVED', 'incident', inc.id, a.id, { ...res });
   return res;
+}
+
+/**
+ * Named backup reviewer. Once the incident is resolved, a primary who has no counted decision (none, or their membership was revoked)
+ * by HANDOFF_BUSINESS_DAYS UTC business days later hands their seat to the backup named in the signed terms. The hand-off is
+ * append-only and audited; it never decides anything by itself (held days stay unbilled until the seats decide).
+ * Legacy terms without backups return an empty set and keep their old behaviour. Returns the primaries that are handed off.
+ */
+export async function applyHandoffs(q: Queryable, a: any, inc: any, cfg: ReviewerConfig, actor: string): Promise<Set<string>> {
+  const existing = new Set((await q.query<any>('SELECT primary_user_id FROM reviewer_handoffs WHERE incident_id=$1 AND agreement_id=$2', [inc.id, a.id])).rows.map((r: any) => r.primary_user_id as string));
+  const backups = backupIds(cfg);
+  if (inc.status !== 'RESOLVED' || !inc.resolved_at || !backups.some(Boolean)) return existing;
+  const link = (await q.query<any>('SELECT review_status FROM incident_agreements WHERE incident_id=$1 AND agreement_id=$2', [inc.id, a.id])).rows[0];
+  if (!link || ['CONFIRMED_COVERED_DEFECT', 'NOT_COVERED', 'UNRESOLVED'].includes(link.review_status)) return existing;
+  const deadline = addUtcBusinessDays(new Date(inc.resolved_at), HANDOFF_BUSINESS_DAYS);
+  if (agreementNow(a) < deadline) return existing;
+  const primaries = primaryIds(cfg);
+  const counted = new Set((await q.query<any>(`SELECT d.reviewer_user_id FROM review_decisions d JOIN memberships m ON m.user_id=d.reviewer_user_id AND m.revoked_at IS NULL AND m.role IN ('tech_lead','reviewer')
+    WHERE d.incident_id=$1 AND d.agreement_id=$2 AND d.reviewer_user_id = ANY($3::text[])`, [inc.id, a.id, primaries])).rows.map((r: any) => r.reviewer_user_id as string));
+  for (const [i, primary] of primaries.entries()) {
+    const backup = backups[i];
+    if (!backup || existing.has(primary) || counted.has(primary)) continue;
+    const ins = await q.query('INSERT INTO reviewer_handoffs(id,incident_id,agreement_id,primary_user_id,backup_user_id,deadline) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING RETURNING id', [newId('rho'), inc.id, a.id, primary, backup, deadline]);
+    existing.add(primary);
+    if (!ins.rows[0]) continue; // a concurrent evaluation already recorded it
+    await audit(q, actor, 'REVIEWER_HANDOFF', 'incident', inc.id, a.id, { from_user_id: primary, to_user_id: backup, deadline: deadline.toISOString(), business_days: HANDOFF_BUSINESS_DAYS });
+    const names = (await q.query<any>('SELECT id,name FROM users WHERE id = ANY($1::text[])', [[primary, backup]])).rows;
+    const nm = (id: string) => names.find((u: any) => u.id === id)?.name ?? id;
+    for (const org of [a.agency_org_id, a.client_org_id]) await q.query('INSERT INTO notifications(id,org_id,agreement_id,kind,message) VALUES ($1,$2,$3,$4,$5)', [newId('ntf'), org, a.id, 'REVIEWER_HANDOFF',
+      `${inc.ref}: ${nm(primary)} did not decide within ${HANDOFF_BUSINESS_DAYS} business days; the decision moved to backup reviewer ${nm(backup)}. Affected days stay unbilled.`]);
+  }
+  return existing;
 }
 
 /**

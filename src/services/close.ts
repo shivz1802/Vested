@@ -58,12 +58,12 @@ export async function closeAndCharge(db: Db, stripe: StripeGateway, p: Principal
  */
 export async function voteUnknownDay(db: Db, p: Principal, agreementId: string, dayIndex: number, healthy: boolean, note?: string) {
   const { effectiveTerms, newId } = await import('./common.js');
-  const { designatedIds } = await import('../domain/adjudication.js');
+  const { primaryIds } = await import('../domain/adjudication.js'); // UNKNOWN-day votes stay with the primary seats (no backup hand-off)
   const { transition, finalizeAccrual } = await import('./accrual.js');
   return db.tx(async (q) => {
     const a = await getAgreementFor(q, p, agreementId, { forUpdate: true });
     const { terms } = await effectiveTerms(q, a.id);
-    const ids = designatedIds(terms.reviewers);
+    const ids = primaryIds(terms.reviewers);
     if (!ids.includes(p.userId)) throw new HttpError(403, 'you are not a designated reviewer for this agreement');
     const day = (await q.query<any>('SELECT * FROM contract_days WHERE agreement_id=$1 AND day_index=$2 FOR UPDATE', [a.id, dayIndex])).rows[0];
     if (!day || day.state !== 'PENDING' || day.health !== 'UNKNOWN') throw new HttpError(409, 'this day is not an UNKNOWN day awaiting review');

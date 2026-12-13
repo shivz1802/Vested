@@ -16,7 +16,7 @@ import type { Llm } from '../ai/llm.js';
 import { StripeApiError, type StripeGateway } from '../stripe/gateway.js';
 import { demoAdvance, demoDeploy, demoFixDeployed } from '../services/demo.js';
 import { seedBase, seedVisit, isVisitorUser, PERSONAS, DEMO_TERMS } from '../seed.js';
-import { designatedIds } from '../domain/adjudication.js';
+import { designatedIds, primaryIds, backupIds, withHandoffs, HANDOFF_BUSINESS_DAYS } from '../domain/adjudication.js';
 import { redactDeep } from '../ai/redact.js';
 import { CURRENCIES } from '../domain/pricing.js';
 
@@ -105,7 +105,7 @@ export function createApp(deps: Deps) {
   app.get('/api/agreements', wrap(async (req) => {
     const p = need(req); const orgs = p.memberships.map((m) => m.org_id);
     const rows = (await db.query<any>(`SELECT a.*, c.pr_ref, c.title, ao.name agency_name, co.name client_name, v.terms FROM agreements a JOIN code_changes c ON c.id=a.change_id JOIN organizations ao ON ao.id=a.agency_org_id JOIN organizations co ON co.id=a.client_org_id JOIN agreement_versions v ON v.agreement_id=a.id AND v.version=a.current_version
-      WHERE a.agency_org_id = ANY($1::text[]) OR a.client_org_id = ANY($1::text[]) OR v.terms->'reviewers'->>'reviewer_user_id'=$2 OR v.terms->'reviewers'->'tech_lead_user_ids' @> to_jsonb($2::text) ORDER BY a.created_at DESC`, [orgs, p.userId])).rows;
+      WHERE a.agency_org_id = ANY($1::text[]) OR a.client_org_id = ANY($1::text[]) OR v.terms->'reviewers'->>'reviewer_user_id'=$2 OR v.terms->'reviewers'->'tech_lead_user_ids' @> to_jsonb($2::text) OR v.terms->'reviewers'->>'backup_reviewer_user_id'=$2 OR v.terms->'reviewers'->'backup_user_ids' @> to_jsonb($2::text) ORDER BY a.created_at DESC`, [orgs, p.userId])).rows;
     const out = [];
     for (const a of rows) {
       const t = await agreementTotals(db, a.id);
@@ -123,7 +123,8 @@ export function createApp(deps: Deps) {
   app.get('/api/agreements/:id/invoice-preview', wrap(async (req) => invoicePreview(db, stripe, need(req), param(req, 'id'))));
 
   app.get('/api/agreements/:id', wrap(async (req) => {
-    const p = need(req); const a = await getAgreementFor(db, p, param(req, 'id'));
+    const p = need(req); let a = await getAgreementFor(db, p, param(req, 'id'));
+    if (await escalateStaleReviews(db, a.id)) a = await getAgreementFor(db, p, a.id); // lazy deadlines: hand-offs and escalation
     const { terms, version } = await effectiveTerms(db, a.id);
     const versions = (await db.query<any>('SELECT version, terms, terms_hash, created_at FROM agreement_versions WHERE agreement_id=$1 ORDER BY version', [a.id])).rows;
     const acceptances = (await db.query<any>('SELECT ac.version, ac.party, ac.accepted_at, ac.terms_hash, u.name FROM agreement_acceptances ac JOIN users u ON u.id=ac.user_id WHERE ac.agreement_id=$1 ORDER BY ac.accepted_at', [a.id])).rows;
@@ -169,7 +170,9 @@ export function createApp(deps: Deps) {
       const a = ags.find((x: any) => x.id === l.agreement_id);
       const names = (await db.query<any>('SELECT id,name FROM users WHERE id = ANY($1::text[])', [designatedIds(l.terms.reviewers)])).rows;
       const days = (await db.query<any>(`SELECT day_index,state,amount_cents FROM contract_days WHERE agreement_id=$1 AND window_start < COALESCE($3::timestamptz, 'infinity') AND window_end > $2 ORDER BY day_index`, [l.agreement_id, inc.started_at, inc.resolved_at])).rows;
-      mine.push({ agreement_id: l.agreement_id, review_status: l.review_status, reviewer_mode: l.terms.reviewers.mode, required_approvals: l.terms.reviewers.mode === 'DUAL_TECH_LEADS' ? 2 : 1, designated: names, i_can_review: designatedIds(l.terms.reviewers).includes(p.userId), affected_days: days, covered_defect_definition: l.terms.covered_defect_definition, exclusions: l.terms.exclusions, currency: l.terms.currency ?? 'USD', change_pr: a?.change_id });
+      const handoffs = (await db.query<any>('SELECT primary_user_id, backup_user_id, deadline, created_at FROM reviewer_handoffs WHERE incident_id=$1 AND agreement_id=$2 ORDER BY created_at', [inc.id, l.agreement_id])).rows;
+      const seats = primaryIds(withHandoffs(l.terms.reviewers, new Set(handoffs.map((h: any) => h.primary_user_id))));
+      mine.push({ agreement_id: l.agreement_id, review_status: l.review_status, reviewer_mode: l.terms.reviewers.mode, required_approvals: l.terms.reviewers.mode === 'DUAL_TECH_LEADS' ? 2 : 1, designated: names, primaries: primaryIds(l.terms.reviewers), backups: backupIds(l.terms.reviewers), seats, handoffs, handoff_business_days: HANDOFF_BUSINESS_DAYS, i_can_review: seats.includes(p.userId), affected_days: days, covered_defect_definition: l.terms.covered_defect_definition, exclusions: l.terms.exclusions, currency: l.terms.currency ?? 'USD', change_pr: a?.change_id });
     }
     return redactDeep({ incident: inc, agreements: mine, evidence: evidence.filter((e: any) => e.kind !== 'commit'), commits: evidence.filter((e: any) => e.kind === 'commit').map((e: any) => e.payload), investigations: investigations.map((i: any) => ({ ...i, report: i.status === 'VALIDATED' ? i.report : null })), decisions, can_investigate: p.memberships.some((m) => m.org_id === inc.org_id) });
   }));
@@ -210,7 +213,7 @@ export function createApp(deps: Deps) {
     const sfx = crypto.randomBytes(4).toString('hex');
     const ids = await seedVisit(db, sfx);
     const ada = (await loadPrincipal(db, ids.ada))!, priya = (await loadPrincipal(db, ids.priya))!;
-    const { id } = await createAgreement(db, ada, { ...DEMO_TERMS(), currency, health_criteria: { ...DEMO_TERMS().health_criteria, grace_hours: 24 }, client_org_id: ids.client, repository_id: ids.repo, reviewers: { mode: 'DUAL_TECH_LEADS', tech_lead_user_ids: [ids.grace, ids.marcus] } });
+    const { id } = await createAgreement(db, ada, { ...DEMO_TERMS(), currency, health_criteria: { ...DEMO_TERMS().health_criteria, grace_hours: 24 }, client_org_id: ids.client, repository_id: ids.repo, reviewers: { mode: 'DUAL_TECH_LEADS', tech_lead_user_ids: [ids.grace, ids.marcus], backup_user_ids: [ids.kofi, ids.lena] } });
     await acceptAgreement(db, ada, id, 1); await acceptAgreement(db, priya, id, 1);
     res.setHeader('Set-Cookie', `vs=${encodeURIComponent(makeCookie(ids.priya))}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400${config.publicUrl.startsWith('https') ? '; Secure' : ''}`);
     return { agreement_id: id };

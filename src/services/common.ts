@@ -25,7 +25,7 @@ export async function audit(q: Queryable, actor: string, action: string, entityT
 export async function getAgreementFor(q: Queryable, p: Principal, id: string, opts: { forUpdate?: boolean } = {}) {
   const orgIds = p.memberships.map((m) => m.org_id);
   const r = await q.query<any>(`SELECT a.* FROM agreements a WHERE a.id=$1 AND (a.agency_org_id = ANY($2::text[]) OR a.client_org_id = ANY($2::text[])
-    OR EXISTS (SELECT 1 FROM agreement_versions v WHERE v.agreement_id=a.id AND v.version=a.current_version AND (v.terms->'reviewers'->>'reviewer_user_id' = $3 OR v.terms->'reviewers'->'tech_lead_user_ids' @> to_jsonb($3::text))))${opts.forUpdate ? ' FOR UPDATE OF a' : ''}`, [id, orgIds, p.userId]);
+    OR EXISTS (SELECT 1 FROM agreement_versions v WHERE v.agreement_id=a.id AND v.version=a.current_version AND (v.terms->'reviewers'->>'reviewer_user_id' = $3 OR v.terms->'reviewers'->'tech_lead_user_ids' @> to_jsonb($3::text) OR v.terms->'reviewers'->>'backup_reviewer_user_id' = $3 OR v.terms->'reviewers'->'backup_user_ids' @> to_jsonb($3::text))))${opts.forUpdate ? ' FOR UPDATE OF a' : ''}`, [id, orgIds, p.userId]);
   if (!r.rows[0]) throw new HttpError(404, 'agreement not found');
   return r.rows[0];
 }

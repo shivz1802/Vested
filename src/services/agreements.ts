@@ -2,18 +2,24 @@ import type { Db, Queryable } from '../db/db.js';
 import { HttpError, Principal, audit, effectiveTerms, getAgreementFor, newId, partyOf } from './common.js';
 import { TermsInput, buildTerms, hashTerms, type Terms } from '../domain/terms.js';
 import { buildWindows } from '../domain/pricing.js';
-import { designatedIds } from '../domain/adjudication.js';
+import { designatedIds, hasAllBackups } from '../domain/adjudication.js';
 
-async function validateReviewers(q: Queryable, agencyOrg: string, clientOrg: string, t: ReturnType<typeof TermsInput.parse>) {
-  const ids = designatedIds(t.reviewers);
+async function validateReviewers(q: Queryable, agencyOrg: string, clientOrg: string, t: ReturnType<typeof TermsInput.parse>, requireBackup: boolean) {
+  const cfg = t.reviewers;
+  if (requireBackup && !hasAllBackups(cfg)) throw new HttpError(422, 'a named backup reviewer is required for every primary reviewer');
+  const ids = designatedIds(cfg);
   const r = await q.query<any>(`SELECT m.user_id, m.org_id, m.role, o.kind FROM memberships m JOIN organizations o ON o.id=m.org_id WHERE m.user_id = ANY($1::text[]) AND m.revoked_at IS NULL`, [ids]);
-  if (t.reviewers.mode === 'DUAL_TECH_LEADS') {
-    const leads = ids.map((id) => r.rows.find((x: any) => x.user_id === id && x.role === 'tech_lead' && (x.org_id === agencyOrg || x.org_id === clientOrg)));
+  const lead = (id: string | undefined, org: string) => !!id && r.rows.some((x: any) => x.user_id === id && x.role === 'tech_lead' && x.org_id === org);
+  const indep = (id: string | undefined) => !!id && r.rows.some((x: any) => x.user_id === id && x.role === 'reviewer' && x.kind === 'independent');
+  if (cfg.mode === 'DUAL_TECH_LEADS') {
+    const leads = cfg.tech_lead_user_ids.map((id) => r.rows.find((x: any) => x.user_id === id && x.role === 'tech_lead' && (x.org_id === agencyOrg || x.org_id === clientOrg)));
     if (leads.some((l) => !l)) throw new HttpError(422, 'both designated reviewers must be active technical leads of the agency or the client');
     if (!leads.some((l: any) => l.org_id === clientOrg) || !leads.some((l: any) => l.org_id === agencyOrg)) throw new HttpError(422, 'dual approval requires one technical lead from each party');
+    // Each backup stands in for one seat, so it must be an active technical lead of the SAME party as that seat's primary.
+    cfg.backup_user_ids?.forEach((b, i) => { if (!lead(b, leads[i].org_id)) throw new HttpError(422, `backup reviewer ${i + 1} must be an active technical lead of the same party as primary reviewer ${i + 1}`); });
   } else {
-    const ok = r.rows.some((x: any) => x.user_id === ids[0] && x.role === 'reviewer' && x.kind === 'independent');
-    if (!ok) throw new HttpError(422, 'named reviewer must be an active reviewer of an independent organization');
+    if (!indep(cfg.reviewer_user_id)) throw new HttpError(422, 'named reviewer must be an active reviewer of an independent organization');
+    if (cfg.backup_reviewer_user_id && !indep(cfg.backup_reviewer_user_id)) throw new HttpError(422, 'the backup reviewer must be an active reviewer of an independent organization');
   }
 }
 
@@ -31,7 +37,7 @@ export async function createAgreement(db: Db, p: Principal, raw: unknown) {
     if (!repo) throw new HttpError(422, 'repository not found for this agency');
     const commit = await q.query('SELECT 1 FROM repo_commits WHERE repo_id=$1 AND sha=$2', [repo.id, input.accepted_commit_sha]);
     if (!commit.rows[0]) throw new HttpError(422, 'accepted commit SHA does not exist in the connected repository');
-    await validateReviewers(q, agencyM.org_id, client.id, input);
+    await validateReviewers(q, agencyM.org_id, client.id, input, true);
     const terms = buildTerms(input);
     const existing = (await q.query<any>('SELECT * FROM code_changes WHERE repo_id=$1 AND pr_ref=$2', [repo.id, input.pr_ref])).rows[0];
     let changeId = existing?.id as string;
@@ -41,7 +47,7 @@ export async function createAgreement(db: Db, p: Principal, raw: unknown) {
       await q.query('INSERT INTO code_changes(id,repo_id,pr_ref,title,target_branch,accepted_commit_sha) VALUES ($1,$2,$3,$4,$5,$6)', [changeId, repo.id, input.pr_ref, input.title, input.target_branch, input.accepted_commit_sha]);
     }
     const id = newId('agr');
-    await q.query('INSERT INTO agreements(id,agency_org_id,client_org_id,repo_id,change_id,created_by) VALUES ($1,$2,$3,$4,$5,$6)', [id, agencyM.org_id, client.id, repo.id, changeId, p.userId]);
+    await q.query('INSERT INTO agreements(id,agency_org_id,client_org_id,repo_id,change_id,created_by,requires_backup_reviewer) VALUES ($1,$2,$3,$4,$5,$6,true)', [id, agencyM.org_id, client.id, repo.id, changeId, p.userId]);
     await q.query('INSERT INTO agreement_versions(id,agreement_id,version,terms,terms_hash,created_by) VALUES ($1,$2,1,$3,$4,$5)', [newId('av'), id, JSON.stringify(terms), hashTerms(terms), p.userId]);
     await audit(q, p.userId, 'AGREEMENT_PROPOSED', 'agreement', id, id, { max_fee_cents: terms.max_fee_cents, terms_hash: hashTerms(terms) });
     return { id, version: 1 };
@@ -65,7 +71,7 @@ export async function amendAgreement(db: Db, p: Principal, agreementId: string, 
       const frozen: (keyof Terms)[] = ['max_fee_cents', 'currency', 'accepted_commit_sha', 'production_deployment_ref', 'pr_ref', 'repository_id', 'client_org_id'];
       for (const k of frozen) if (JSON.stringify(cur.terms[k]) !== JSON.stringify(next[k])) throw new HttpError(409, `amendment of an active agreement may not change ${String(k)}`);
     }
-    await validateReviewers(q, a.agency_org_id, a.client_org_id, parsed.data);
+    await validateReviewers(q, a.agency_org_id, a.client_org_id, parsed.data, a.requires_backup_reviewer);
     const latest = (await q.query<any>('SELECT max(version) v FROM agreement_versions WHERE agreement_id=$1', [a.id])).rows[0].v as number;
     const v = latest + 1;
     await q.query('INSERT INTO agreement_versions(id,agreement_id,version,terms,terms_hash,created_by) VALUES ($1,$2,$3,$4,$5,$6)', [newId('av'), a.id, v, JSON.stringify(next), hashTerms(next), p.userId]);
@@ -103,6 +109,16 @@ export async function tryActivate(q: Queryable, agreementId: string): Promise<bo
   const { terms, version } = await effectiveTerms(q, a.id);
   const acc = (await q.query<any>('SELECT max(accepted_at) t, count(*)::int n FROM agreement_acceptances WHERE agreement_id=$1 AND version=$2', [a.id, version])).rows[0];
   if (acc.n !== 2) return false;
+  if (a.requires_backup_reviewer) {
+    // Terms signed under the backup rule: every primary AND backup must be named and still an active member, or the change cannot start earning.
+    const ids = designatedIds(terms.reviewers);
+    const act = await q.query<any>(`SELECT DISTINCT user_id FROM memberships WHERE user_id = ANY($1::text[]) AND revoked_at IS NULL AND role IN ('tech_lead','reviewer')`, [ids]);
+    if (!hasAllBackups(terms.reviewers) || act.rows.length !== ids.length) {
+      const last = (await q.query<any>(`SELECT 1 FROM audit_log WHERE agreement_id=$1 AND action='ACTIVATION_BLOCKED_REVIEWERS' AND details->>'version'=$2`, [a.id, String(version)])).rows[0];
+      if (!last) await audit(q, 'system', 'ACTIVATION_BLOCKED_REVIEWERS', 'agreement', a.id, a.id, { version, reason: 'a primary or backup reviewer is missing or no longer active' });
+      return false;
+    }
+  }
   const gate = new Date(Math.max(new Date(acc.t).getTime(), new Date(a.payment_authorized_at).getTime()));
   const d = (await q.query<any>(
     `SELECT * FROM deployments WHERE repo_id=$1 AND change_id=$2 AND environment='production' AND kind='initial' AND commit_sha=$3 AND external_ref=$4 AND deployed_at >= $5 ORDER BY deployed_at LIMIT 1`,

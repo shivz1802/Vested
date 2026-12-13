@@ -11,9 +11,13 @@ export const HealthCriteria = z.object({
   grace_hours: z.number().int().min(0).max(72), // delayed telemetry / delayed incident reporting window
 });
 
+// Backups are optional in the schema so stored legacy terms still parse; new agreements must name them (enforced in services/agreements).
 export const Reviewers = z.discriminatedUnion('mode', [
-  z.object({ mode: z.literal('DUAL_TECH_LEADS'), tech_lead_user_ids: z.tuple([z.string(), z.string()]).refine(([a, b]) => a !== b, 'two distinct technical leads required') }),
-  z.object({ mode: z.literal('NAMED_REVIEWER'), reviewer_user_id: z.string() }),
+  z.object({ mode: z.literal('DUAL_TECH_LEADS'), tech_lead_user_ids: z.tuple([z.string(), z.string()]).refine(([a, b]) => a !== b, 'two distinct technical leads required'),
+    backup_user_ids: z.tuple([z.string(), z.string()]).optional() })
+    .refine((r) => !r.backup_user_ids || new Set([...r.tech_lead_user_ids, ...r.backup_user_ids]).size === 4, 'each backup must be a different person from every other reviewer'),
+  z.object({ mode: z.literal('NAMED_REVIEWER'), reviewer_user_id: z.string(), backup_reviewer_user_id: z.string().optional() })
+    .refine((r) => r.backup_reviewer_user_id !== r.reviewer_user_id, 'the backup must be a different person from the named reviewer'),
 ]);
 
 export const TermsInput = z.object({

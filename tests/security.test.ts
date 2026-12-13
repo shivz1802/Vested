@@ -117,7 +117,7 @@ describe('G. security & isolation (HTTP)', () => {
     expect((await call(j1.cookie, 'GET', `/api/agreements/${j2.id}`)).status).toBe(404);
     const ppl2 = (await call(j2.cookie, 'GET', `/api/demo/${j2.id}/people`)).json;
     expect((await call(j1.cookie, 'POST', `/api/demo/${j1.id}/view-as`, { user_id: ppl2[0].id })).status).toBe(403);
-    const ppl1 = (await call(j1.cookie, 'GET', `/api/demo/${j1.id}/people`)).json; expect(ppl1.length).toBe(4);
+    const ppl1 = (await call(j1.cookie, 'GET', `/api/demo/${j1.id}/people`)).json; expect(ppl1.length).toBe(6); // 4 people + 2 named backup reviewers
     expect((await call(j1.cookie, 'POST', '/api/demo/reset')).status).toBe(404);
   });
   it('Start demo in EUR/GBP: the agreement, list and config carry the currency; unsupported currencies are rejected', async () => {

@@ -143,8 +143,10 @@ async function newAgreement() {
   const leads = dir.reviewers.filter((r) => r.role === 'tech_lead'), indep = dir.reviewers.filter((r) => r.kind === 'independent');
   const mk = (arr, sel) => h('select', null, arr.map((r) => h('option', { value: r.id, selected: r.id === sel }, `${r.name} — ${r.org}`)));
   const l1 = mk(leads, T?.reviewers.tech_lead_user_ids?.[0]), l2 = mk(leads, T?.reviewers.tech_lead_user_ids?.[1]), nr = mk(indep);
-  const dualBox = h('div', { class: 'grid g2' }, h('div', null, h('label', null, 'Technical lead A'), l1), h('div', null, h('label', null, 'Technical lead B'), l2));
-  const namedBox = h('div', { style: 'display:none' }, h('label', null, 'Independent reviewer'), nr);
+  const b1 = mk(leads, T?.reviewers.backup_user_ids?.[0]), b2 = mk(leads, T?.reviewers.backup_user_ids?.[1]), nb = mk(indep, indep[1]?.id);
+  const dualBox = h('div', { class: 'grid g2' }, h('div', null, h('label', null, 'Technical lead A'), l1), h('div', null, h('label', null, 'Technical lead B'), l2),
+    h('div', null, h('label', null, 'Backup for lead A (same party)'), b1), h('div', null, h('label', null, 'Backup for lead B (same party)'), b2));
+  const namedBox = h('div', { style: 'display:none' }, h('label', null, 'Independent reviewer'), nr, h('label', null, 'Backup independent reviewer'), nb);
   mode.onchange = () => { dualBox.style.display = mode.value === 'DUAL_TECH_LEADS' ? '' : 'none'; namedBox.style.display = mode.value === 'NAMED_REVIEWER' ? '' : 'none'; };
   const hc = T?.health_criteria || {};
   const commit = h('select', null, (repo.commits || []).map((c) => h('option', { value: c.sha, selected: T && c.sha === T.accepted_commit_sha }, `${short(c.sha)} · ${c.message.split('\n')[0]}`)));
@@ -154,7 +156,7 @@ async function newAgreement() {
     const body = { client_org_id: clientSel.value, repository_id: repo.id, pr_ref: f.pr.value, target_branch: f.branch.value, title: f.title.value, accepted_commit_sha: commit.value, production_deployment_ref: f.dep.value, max_fee_cents: cents, currency: cur.value,
       health_criteria: { services: f.svc.value.split(',').map((s) => s.trim()).filter(Boolean), max_error_rate: Number(f.err.value) / 100, max_p95_ms: Number(f.p95.value), require_checks_pass: true, min_observations_per_day: Number(f.minobs.value), grace_hours: Number(f.grace.value) },
       qualifying_severities: sevBoxes.filter((c) => c.checked).map((c) => c.dataset.sev), covered_defect_definition: def.value, exclusions: excl.value.split('\n').map((s) => s.trim()).filter(Boolean),
-      reviewers: mode.value === 'DUAL_TECH_LEADS' ? { mode: 'DUAL_TECH_LEADS', tech_lead_user_ids: [l1.value, l2.value] } : { mode: 'NAMED_REVIEWER', reviewer_user_id: nr.value } };
+      reviewers: mode.value === 'DUAL_TECH_LEADS' ? { mode: 'DUAL_TECH_LEADS', tech_lead_user_ids: [l1.value, l2.value], backup_user_ids: [b1.value, b2.value] } : { mode: 'NAMED_REVIEWER', reviewer_user_id: nr.value, backup_reviewer_user_id: nb.value } };
     const r = await api('POST', '/api/agreements', body); location.hash = `#/agreements/${r.id}`;
   }) }, 'Create agreement (v1)');
   mount(h('h1', null, 'New reliability agreement'), h('p', { class: 'mut' }, 'One agreement per production change. Terms become immutable once accepted; changes need a versioned amendment and fresh acceptance.'),
@@ -166,7 +168,7 @@ async function newAgreement() {
         h('h3', { style: 'margin-top:20px' }, 'Health criteria'), inp('svc', 'Monitored services (comma-separated)', (hc.services || ['billing-api']).join(', ')), inp('err', 'Max error rate (%)', ((hc.max_error_rate ?? 0.02) * 100).toString(), 'number'), inp('p95', 'Max p95 latency (ms)', hc.max_p95_ms ?? 800, 'number'), inp('minobs', 'Min valid observations per day', hc.min_observations_per_day ?? 2, 'number'), inp('grace', 'Telemetry / incident-reporting grace (hours)', hc.grace_hours ?? 6, 'number'))),
     h('div', { class: 'card' }, h('h3', null, 'Incidents, defects & reviewers'), h('label', null, 'Severities that pause billing'), h('div', null, sevBoxes.map((c) => h('label', { style: 'display:inline-flex;gap:6px;margin-right:14px' }, c, c.dataset.sev))),
       h('label', null, 'Covered-defect definition'), def, h('label', null, 'Explicit exclusions (one per line)'), excl,
-      h('label', null, 'Reviewer configuration'), mode, dualBox, namedBox, h('p', { class: 'small mut' }, 'AI can investigate but can never approve or reject a defect.')),
+      h('label', null, 'Reviewer configuration'), mode, dualBox, namedBox, h('p', { class: 'small mut' }, 'Each primary reviewer has a named backup. If a primary has not decided 3 UTC business days after the incident is resolved, the decision moves to their backup. AI can investigate but can never approve or reject a defect.')),
     submit);
   upd(); f.fee.addEventListener('input', upd); cur.addEventListener('change', upd);
   // Enter in any single-line field submits; the first field is focused on open. Failed submits keep everything typed (no re-render on error).
@@ -259,7 +261,7 @@ function termsTab(d) {
       kv('Health criteria', `error rate ≤ ${(T.health_criteria.max_error_rate * 100).toFixed(1)}%, p95 ≤ ${T.health_criteria.max_p95_ms} ms, required checks pass, ≥ ${T.health_criteria.min_observations_per_day} valid observations/day, ${T.health_criteria.grace_hours}h grace; services: ${T.health_criteria.services.join(', ')}`),
       kv('Qualifying severities', T.qualifying_severities.join(', ')), kv('Day affected if', 'incident overlaps the day for any positive duration (half-open UTC windows)'))),
     h('div', { class: 'card' }, h('h3', null, 'Covered defect & exclusions'), h('p', null, T.covered_defect_definition), h('ul', null, T.exclusions.map((e) => h('li', null, e))),
-      h('h3', null, 'Reviewers'), h('p', null, T.reviewers.mode === 'DUAL_TECH_LEADS' ? 'Dual approval: both designated technical leads must decide. One approval never suffices.' : 'A named independent reviewer decides.'), h('ul', null, d.reviewers.map((r) => h('li', null, r.name))),
+      h('h3', null, 'Reviewers'), h('p', null, T.reviewers.mode === 'DUAL_TECH_LEADS' ? 'Dual approval: both designated technical leads must decide. One approval never suffices.' : 'A named independent reviewer decides.'), h('ul', null, d.reviewers.map((r) => h('li', null, r.name, reviewerRole(T.reviewers, r.id)))),
       h('h3', null, 'Acceptance records'), d.acceptances.length ? h('table', null, h('tbody', null, d.acceptances.map((a) => h('tr', null, h('td', null, 'v' + a.version), h('td', null, a.party), h('td', null, a.name), h('td', null, dt(a.accepted_at)), h('td', { class: 'mono small' }, short(a.terms_hash)))))) : h('p', { class: 'mut' }, 'No acceptances yet.'),
       h('p', { class: 'small mut' }, `Versions: ${d.versions.map((v) => `v${v.version} (${short(v.terms_hash)})`).join(' · ')} — each is immutable.`)));
 }
@@ -319,6 +321,11 @@ async function incidentPage(id) {
       h('div', { class: 'card' }, h('h3', null, 'Tests, logs & metrics (retrieved evidence)'), tests.map((t) => h('div', { class: 'small' }, h('span', { class: 'chip ' + (t.payload.status === 'FAILED' ? 'bad' : 'ok') }, t.payload.status), ' ', t.ref_key, t.payload.output && h('pre', { class: 'log' }, t.payload.output))), logs.map((l) => h('pre', { class: 'log' }, `[${l.ref_key}] ${l.payload.ts} ${l.payload.level} ${l.payload.message}`)), mets.map((m) => h('pre', { class: 'log' }, `[${m.ref_key}] ${JSON.stringify(m.payload)}`)))));
 }
 
+function reviewerRole(cfg, id) {
+  const backups = cfg.mode === 'DUAL_TECH_LEADS' ? (cfg.backup_user_ids || []) : [cfg.backup_reviewer_user_id];
+  return h('span', { class: 'small mut' }, backups.includes(id) ? ' · backup reviewer' : ' · primary reviewer');
+}
+
 function adjudication(d, ag, incId) {
   const decs = d.decisions.filter((x) => x.agreement_id === ag.agreement_id); const note = h('input', { placeholder: 'Decision note (recorded in the audit trail)' });
   const mine = decs.some((x) => x.user_id === window.__me);
@@ -329,7 +336,10 @@ function adjudication(d, ag, incId) {
     h('div', { class: 'row', style: 'justify-content:space-between' }, h('b', null, `Agreement ${short(ag.agreement_id)}…`), chip(ag.review_status, tone(ag.review_status))),
     h('p', { class: 'small' }, h('b', null, 'Covered defect: '), ag.covered_defect_definition), h('p', { class: 'small' }, h('b', null, 'Exclusions: '), ag.exclusions.join('; ')),
     h('p', { class: 'small' }, `Required approvals: ${ag.required_approvals} (${ag.reviewer_mode === 'DUAL_TECH_LEADS' ? 'both technical leads' : 'named independent reviewer'}). Affected days: ${ag.affected_days.map((x) => 'D' + x.day_index).join(', ') || 'none'} = ${money(excl, ag.currency)}. Confirming excludes these days permanently; ruling not-covered releases them to billable.`),
-    ag.designated.map((r) => { const x = decs.find((y) => y.user_id === r.id); return h('div', { class: 'sig' }, h('b', null, r.name), x ? h('span', null, chip(x.outcome, tone(x.outcome)), ' ', h('span', { class: 'small mut' }, dt(x.created_at)), x.note && h('span', { class: 'small' }, ' — ' + x.note)) : h('span', { class: 'chip' }, 'awaiting decision')); }),
+    ag.designated.map((r) => { const x = decs.find((y) => y.user_id === r.id); const handed = (ag.handoffs || []).find((ho) => ho.primary_user_id === r.id);
+      const standby = (ag.backups || []).includes(r.id) && !(ag.seats || []).includes(r.id);
+      if (handed || standby) return h('div', { class: 'sig' }, h('b', null, r.name), h('span', { class: 'chip' }, handed ? 'handed to backup' : `backup · steps in after ${ag.handoff_business_days} business days`));
+      return h('div', { class: 'sig' }, h('b', null, r.name), x ? h('span', null, chip(x.outcome, tone(x.outcome)), ' ', h('span', { class: 'small mut' }, dt(x.created_at)), x.note && h('span', { class: 'small' }, ' — ' + x.note)) : h('span', { class: 'chip' }, 'awaiting decision')); }),
     ag.i_can_review && !mine && ['PENDING_REVIEW', 'UNRESOLVED'].includes(ag.review_status) ? (d.incident.status === 'RESOLVED' ? h('div', { style: 'margin-top:12px' }, note, h('div', { class: 'row', style: 'margin-top:8px' }, btn('CONFIRMED_COVERED_DEFECT', 'danger', 'Confirm covered defect'), btn('NOT_COVERED', '', 'Not covered'), btn('UNRESOLVED', 'ghost', 'Unresolved'))) : h('div', { class: 'note' }, 'The incident must be resolved with verified remediation before adjudication, so the affected days are known.')) : null,
     !ag.i_can_review && h('p', { class: 'small mut' }, 'Only designated reviewers can decide.'));
 }
