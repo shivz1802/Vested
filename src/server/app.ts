@@ -186,7 +186,7 @@ export function createApp(deps: Deps) {
   app.post('/api/incidents/:id/investigate', limit('ai', 12, 60_000), wrap(async (req) => {
     const p = need(req); const { inc } = await visibleIncident(p, param(req, 'id'));
     if (!p.memberships.some((m) => m.org_id === inc.org_id)) throw new HttpError(403, 'only the owning agency can run investigations');
-    if (!deps.llm) throw new HttpError(503, 'AI investigator is not configured (ANTHROPIC_API_KEY missing)');
+    if (!deps.llm) throw new HttpError(503, 'AI investigator is not configured (set LLM_API_KEY for Gemini, or ANTHROPIC_API_KEY)');
     return investigate(db, deps.llm, inc.id, p.userId);
   }));
   app.post('/api/incidents/:id/review', wrap(async (req) => {

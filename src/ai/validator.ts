@@ -34,8 +34,9 @@ export async function validateReport(q: Queryable, incidentId: string, raw: unkn
   for (const d of report.deployment_events) { v.checked.deployments++; if (!has('deployment', d)) v.errors.push(`deployment reference "${d}" not found in incident evidence`); }
 
   if (report.suggested_attribution === 'DEFECT_IN_COVERED_CHANGE' && report.likely_changes.length === 0) v.errors.push('attribution to a covered change requires at least one cited commit');
+  if (report.competing_hypotheses.length < 2) v.warnings.push('fewer than two competing hypotheses were weighed; confidence capped for display');
+  if (report.confidence > 0.85) report.confidence = 0.85;
   if (report.confidence >= 0.8) {
-    if (report.competing_hypotheses.length === 0) v.warnings.push('high confidence without any competing hypotheses; confidence capped for display');
     if (report.failing_tests.length === 0 && report.relevant_logs.length === 0) v.warnings.push('high confidence without supporting test or log evidence; confidence capped for display');
     if (report.missing_evidence.length > 0) v.warnings.push('high confidence while declaring missing evidence; confidence capped for display');
   }
