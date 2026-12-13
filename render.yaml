@@ -6,6 +6,8 @@ services:
     name: vested
     runtime: docker
     plan: free
+    branch: main
+    autoDeployTrigger: checksPass   # deploy main only after GitHub CI is green
     healthCheckPath: /api/health
     envVars:
       - { key: NODE_ENV, value: production }

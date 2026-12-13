@@ -1,5 +1,7 @@
 # Vested — Code earns its fee.
 
+[![ci](https://github.com/shivz1802/Vested/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/shivz1802/Vested/actions/workflows/ci.yml)
+
 Reliability-earned billing for AI-first software agencies. Each production change gets a 30-day reliability agreement; a healthy UTC day earns 1/30 of the agreed maximum, a confirmed covered-defect day is never billed, and earned usage is metered to Stripe and invoiced monthly.
 
 **Live demo:** https://vested-dlow.onrender.com (Render free tier + Neon Postgres; sleeps when idle, the first request can take ~50 s). Stripe is **test mode only**.
@@ -37,6 +39,9 @@ Without any key the "Run AI investigation" button returns a 503: there is delibe
 2. **Render** (render.com, free): New -> Blueprint -> this repo. Fill `PUBLIC_URL` (`https://<service>.onrender.com`), `DATABASE_URL`, `STRIPE_SECRET_KEY` (`sk_test_` only), `LLM_API_KEY` (free Gemini key), and a placeholder `STRIPE_WEBHOOK_SECRET`.
 3. **Stripe webhook**: create an endpoint `PUBLIC_URL/api/stripe/webhook` (events listed above) in the Stripe *test* dashboard; put its signing secret into Render's `STRIPE_WEBHOOK_SECRET` and redeploy.
 4. Free instances sleep after ~15 min idle (first request wakes in ~50 s). Open the site once before presenting, or ping `/api/health` every 10 min with a free monitor (UptimeRobot).
+
+## Deploys
+Push to `main` → GitHub Actions CI (`.github/workflows/ci.yml`: typecheck, the full suite on embedded PGlite, and the full suite on a PostgreSQL 16 service, in parallel) → Render deploys **only if every check is green** (`autoDeployTrigger: checksPass` on branch `main` in `render.yaml`). A red CI run means nothing is deployed. Render then waits for `/api/health` to answer before switching traffic. Migrations run on boot and are additive only, so each deploy is safe on its own. CI never sees Stripe or LLM secrets: tests use the fake gateway and a scripted model.
 
 ## Demo data
 Each **Start demo** creates an isolated visitor space (its own orgs, people, repo and agreement), so visitors never share state and no global reset is needed. Locally you can also delete `./.data`. Stripe sandbox objects are not deleted (a customer is created per agreement).
