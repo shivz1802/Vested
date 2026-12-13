@@ -13,6 +13,7 @@ npm test                    # full suite (≈6–7 min; each test boots a fresh 
 npm run typecheck
 ```
 Set `DATABASE_URL` to use a real PostgreSQL (migrations in `migrations/` run automatically).
+To run the whole test suite on a real PostgreSQL server instead of PGlite: `docker run -d --name vested-pg -e POSTGRES_PASSWORD=testpw -p 55432:5432 postgres:16`, then `TEST_DATABASE_URL=postgres://postgres:testpw@localhost:55432/postgres npm test` (each test gets a throwaway database, dropped afterwards).
 
 ## Stripe sandbox setup (assigned account)
 1. Use **test-mode** keys only (the app refuses to boot with a non-`sk_test_`/`rk_test_` key).

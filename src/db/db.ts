@@ -39,6 +39,21 @@ async function pgDb(url: string): Promise<Db> {
   };
 }
 
+/** Test-only: a fresh, isolated database on a real Postgres server (TEST_DATABASE_URL = an admin connection). Dropped on close(). */
+async function pgTestDb(adminUrl: string): Promise<Db> {
+  const pg = (await import('pg')).default;
+  const name = 'vested_t_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+  const admin = new pg.Client({ connectionString: adminUrl }); await admin.connect();
+  await admin.query(`CREATE DATABASE ${name}`); await admin.end();
+  const u = new URL(adminUrl); u.pathname = '/' + name;
+  const inner = await pgDb(u.toString());
+  return { ...inner, async close() {
+    await inner.close();
+    const a = new pg.Client({ connectionString: adminUrl }); await a.connect();
+    await a.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`); await a.end();
+  } };
+}
+
 export async function migrate(db: Db) {
   await db.query('CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())');
   const dir = path.resolve(process.cwd(), 'migrations');
@@ -55,7 +70,8 @@ export async function migrate(db: Db) {
 /** Open a database. `memory` gives an isolated in-memory PGlite (tests). */
 export async function openDb(opts: { memory?: boolean } = {}): Promise<Db> {
   let db: Db;
-  if (opts.memory) db = await pgliteDb();
+  if (opts.memory && process.env.TEST_DATABASE_URL) db = await pgTestDb(process.env.TEST_DATABASE_URL);
+  else if (opts.memory) db = await pgliteDb();
   else if (config.databaseUrl) db = await pgDb(config.databaseUrl);
   else { fs.mkdirSync('.data', { recursive: true }); db = await pgliteDb('.data/pglite'); }
   await migrate(db);

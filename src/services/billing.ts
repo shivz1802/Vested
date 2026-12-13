@@ -42,10 +42,14 @@ export async function startPaymentRecovery(db: Db, stripe: StripeGateway, p: Pri
 // ---------- Transactional outbox -> Stripe meter events ----------
 const backoffMs = (attempts: number) => Math.min(2 ** attempts * 30_000, 3_600_000);
 
-export async function processOutbox(db: Db, stripe: StripeGateway, now = new Date(), limit = 25) {
+export async function processOutbox(db: Db, stripe: StripeGateway, nowArg?: Date, limit = 25) {
+  // On the real clock, "is this row due?" is judged by the database's own clock, the one that stamped next_attempt_at, so app/DB clock skew of a few ms
+  // can never make a just-created row look like it is in the future. An explicit `nowArg` (simulated time, backoff tests) overrides it.
+  const now = nowArg ?? new Date();
+  const dbNow = nowArg ? nowArg : null;
   const claimed = await db.tx(async (q) => {
-    const r = await q.query<any>(`SELECT * FROM transactional_outbox WHERE (status='PENDING' AND next_attempt_at <= $1) OR (status='SENDING' AND lease_until < $1) ORDER BY created_at LIMIT $2 FOR UPDATE SKIP LOCKED`, [now, limit]);
-    for (const row of r.rows) await q.query(`UPDATE transactional_outbox SET status='SENDING', attempts=attempts+1, lease_until=$2, updated_at=now() WHERE id=$1`, [row.id, new Date(now.getTime() + 120_000)]);
+    const r = await q.query<any>(`SELECT * FROM transactional_outbox WHERE (status='PENDING' AND next_attempt_at <= COALESCE($1::timestamptz, now())) OR (status='SENDING' AND lease_until < COALESCE($1::timestamptz, now())) ORDER BY created_at LIMIT $2 FOR UPDATE SKIP LOCKED`, [dbNow, limit]);
+    for (const row of r.rows) await q.query(`UPDATE transactional_outbox SET status='SENDING', attempts=attempts+1, lease_until=COALESCE($2::timestamptz, now() + interval '120 seconds'), updated_at=now() WHERE id=$1`, [row.id, dbNow ? new Date(dbNow.getTime() + 120_000) : null]);
     return r.rows.map((x: any) => ({ ...x, attempts: x.attempts + 1 }));
   });
   const result = { sent: 0, retried: 0, rejected: 0, blocked: 0 };

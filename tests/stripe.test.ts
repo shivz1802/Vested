@@ -190,7 +190,8 @@ describe('E. meter-event delivery (outbox)', () => {
       const led = (await c.db.query<any>(`SELECT * FROM billing_ledger WHERE contract_day_id=$1 AND entry_type='ACCRUAL'`, [d10.id])).rows[0];
       await c.db.query(`UPDATE contract_days SET state='CREDITED' WHERE id=$1`, [d10.id]);
       await c.db.query(`INSERT INTO billing_ledger(id,agreement_id,contract_day_id,entry_type,generation,amount_cents,idempotency_key,earned_for_day) VALUES ('cr1',$1,$2,'CREDIT',1,$3,'credit-k',now())`, [a.id, d10.id, led.amount_cents]);
-      await c.db.query(`INSERT INTO transactional_outbox(id,kind,ledger_id,agreement_id,payload) VALUES ('ob_adj','METER_ADJUSTMENT','cr1',$1,$2)`, [a.id, JSON.stringify({ original_ledger_id: led.id, amount_cents: led.amount_cents })]);
+      // Inserted as already-due: the DB's now() and the app's clock are different machines on a real server and can differ by a few ms, which would make a just-inserted row look 'not yet due'.
+      await c.db.query(`INSERT INTO transactional_outbox(id,kind,ledger_id,agreement_id,payload,next_attempt_at) VALUES ('ob_adj','METER_ADJUSTMENT','cr1',$1,$2, now() - interval '1 minute')`, [a.id, JSON.stringify({ original_ledger_id: led.id, amount_cents: led.amount_cents })]);
       c.stripe.adjustmentsAllowed = allowed; await processOutbox(c.db, c.stripe);
       const ob = (await c.db.query<any>(`SELECT status,last_error FROM transactional_outbox WHERE id='ob_adj'`)).rows[0];
       if (allowed) { expect(ob.status).toBe('SENT'); expect(await c.stripe.meterEventTotal(a.cust)).toBe(130000 - 10000); }
@@ -202,7 +203,7 @@ describe('E. meter-event delivery (outbox)', () => {
     await deliver(c, evt(c, 'invoice.finalized', invoice(a, { status: 'open' })));
     const d = (await day(c, a.id))[0]; const led = (await c.db.query<any>(`SELECT * FROM billing_ledger WHERE contract_day_id=$1`, [d.id])).rows[0];
     await c.db.query(`INSERT INTO billing_ledger(id,agreement_id,contract_day_id,entry_type,generation,amount_cents,idempotency_key,earned_for_day) VALUES ('cr2',$1,$2,'CREDIT',1,$3,'ck2',now())`, [a.id, d.id, led.amount_cents]);
-    await c.db.query(`INSERT INTO transactional_outbox(id,kind,ledger_id,agreement_id,payload) VALUES ('ob_cn','CREDIT_NOTE','cr2',$1,$2)`, [a.id, JSON.stringify({ amount_cents: led.amount_cents })]);
+    await c.db.query(`INSERT INTO transactional_outbox(id,kind,ledger_id,agreement_id,payload,next_attempt_at) VALUES ('ob_cn','CREDIT_NOTE','cr2',$1,$2, now() - interval '1 minute')`, [a.id, JSON.stringify({ amount_cents: led.amount_cents })]);
     await processOutbox(c.db, c.stripe);
     expect(c.stripe.creditNotes).toHaveLength(1); expect(c.stripe.creditNotes[0]).toMatchObject({ invoiceId: 'in_1', amountCents: 10000 });
   });

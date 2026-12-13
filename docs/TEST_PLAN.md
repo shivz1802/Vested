@@ -1,6 +1,8 @@
 # Vested — Test Plan & Results
 
 Run: `npm test` (vitest 3, fresh in-memory PostgreSQL per DB test) and `npm run typecheck` (tsc strict).
+
+**Real PostgreSQL run (13 Dec 2026):** the full suite was also run against a real PostgreSQL 16.16 server in Docker (`TEST_DATABASE_URL=...`): 124/124 pass, and 124/124 on PGlite. That run found two things PGlite alone never showed: (1) `TRUNCATE` bypassed the append-only triggers on the audit log and the other append-only tables (fixed by migration `004_block_truncate.sql`, covered by `tests/db.test.ts`); (2) the outbox worker compared the app's clock with the DB's `now()`, so a row created a few ms earlier could look not-yet-due (about 1 run in 3 of the Stripe suite failed until the worker used the DB clock on the real clock). Not yet run: the new CI workflow on GitHub.
 All Stripe interaction in automated tests goes through **FakeStripe** (webhook *signature verification* uses the real Stripe SDK code path with a locally generated signature). AI tests use a **scripted LLM**. Neither proves behaviour of the live services — see "Not covered".
 
 ## Results
