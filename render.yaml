@@ -1,14 +1,22 @@
-# Render blueprint (not deployed from this repo by the build agent: needs your Render account + secrets).
+# Render blueprint: FREE tier. Deploy: Render dashboard -> New -> Blueprint -> pick this repo.
+# Free Postgres: neon.tech (no card). DATABASE_URL is REQUIRED on the free tier: the embedded PGlite fallback
+# needs ~545 MB RAM and Render free has 512 MB; with Postgres the app uses ~165 MB (measured).
 services:
   - type: web
     name: vested
     runtime: docker
+    plan: free
     healthCheckPath: /api/health
     envVars:
+      - { key: NODE_ENV, value: production }
       - { key: DEMO_MODE, value: "true" }
-      - { key: PUBLIC_URL, sync: false }          # https://<your-service>.onrender.com
+      - { key: PUBLIC_URL, sync: false }           # https://<your-service>.onrender.com (no trailing slash)
       - { key: SESSION_SECRET, generateValue: true }
-      - { key: DATABASE_URL, sync: false }        # Postgres connection string (Render/Neon)
-      - { key: STRIPE_SECRET_KEY, sync: false }   # sk_test_... ONLY
-      - { key: STRIPE_WEBHOOK_SECRET, sync: false }
-      - { key: ANTHROPIC_API_KEY, sync: false }
+      - { key: DATABASE_URL, sync: false }         # Neon connection string (postgresql://...neon.tech/...?sslmode=require)
+      - { key: STRIPE_SECRET_KEY, sync: false }    # sk_test_... ONLY (the app refuses live keys)
+      - { key: STRIPE_WEBHOOK_SECRET, sync: false } # whsec_... of the endpoint pointing at PUBLIC_URL/api/stripe/webhook
+      - { key: STRIPE_METER_ID, value: mtr_test_61VvHiJp5lvc5MTH241K8BcRaZ8rX3iy }
+      - { key: STRIPE_PRICE_ID, value: price_1UlubuK8BcRaZ8rXMd7iyJud }
+      - { key: LLM_API_KEY, sync: false }          # free Gemini key from aistudio.google.com/apikey
+      - { key: LLM_BASE_URL, value: "https://generativelanguage.googleapis.com/v1beta/openai" }
+      - { key: LLM_MODEL, value: gemini-3.5-flash }

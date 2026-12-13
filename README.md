@@ -26,8 +26,12 @@ To run the whole test suite on a real PostgreSQL server instead of PGlite: `dock
 ## AI investigator
 `ANTHROPIC_API_KEY` + optional `AI_MODEL` (default `claude-sonnet-5-5`). Without a key the "Run AI investigation" button returns a 503 — there is deliberately **no canned fallback report**.
 
-## Deploy (not performed)
-`Dockerfile` + `render.yaml` are provided. Provision Postgres, set the env vars above (`PUBLIC_URL` must be the https URL so Checkout return URLs and the Secure cookie work), set `DEMO_MODE=true` only for the judging demo (it enables demo logins and simulation controls), deploy, register the webhook.
+## Deploy (free: Render + Neon + Gemini + Stripe sandbox)
+`render.yaml` is a free-tier blueprint (the image was built and booted locally in production mode against Postgres: health OK, demo start OK, ~165 MB RAM).
+1. **Neon** (neon.tech, free, no card): create a project, copy the connection string -> `DATABASE_URL`. A database is required on Render free (embedded PGlite needs ~545 MB > 512 MB).
+2. **Render** (render.com, free): New -> Blueprint -> this repo. Fill `PUBLIC_URL` (`https://<service>.onrender.com`), `DATABASE_URL`, `STRIPE_SECRET_KEY` (`sk_test_` only), `LLM_API_KEY` (free Gemini key), and a placeholder `STRIPE_WEBHOOK_SECRET`.
+3. **Stripe webhook**: create an endpoint `PUBLIC_URL/api/stripe/webhook` (events listed above) in the Stripe *test* dashboard; put its signing secret into Render's `STRIPE_WEBHOOK_SECRET` and redeploy.
+4. Free instances sleep after ~15 min idle (first request wakes in ~50 s). Open the site once before presenting, or ping `/api/health` every 10 min with a free monitor (UptimeRobot).
 
 ## Demo reset
 `POST /api/demo/reset` (DEMO_MODE only) truncates all app tables and re-seeds orgs/users/repo; or delete `./.data`. Stripe sandbox objects are not deleted (customers are created per agreement). No manual DB edits are ever needed.
